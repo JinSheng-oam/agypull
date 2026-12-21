@@ -374,8 +374,22 @@ function buildMountExpression(payload, bridge) {
     const st = host.__state;
     const root = host.shadowRoot;
 
-    const getAnchorRightEdge = () => {
+    const getUsageMonitorRect = () => {
+      const um = document.getElementById(UM_ID);
+      if (!um) return null;
+      const ur = um.getBoundingClientRect();
+      return ur.width > 0 && ur.left > 80 && ur.top < 80 ? ur : null;
+    };
+
+    const getPaneRightEdge = () => {
       let edge = window.innerWidth - 180;
+      const sash = document.querySelector('[data-testid="aux-pane-sash"]');
+      if (sash) {
+        const sr = sash.getBoundingClientRect();
+        if (sr.left > 160 && sr.left < window.innerWidth - 40) {
+          edge = Math.min(edge, sr.left - 8);
+        }
+      }
       const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
       if (toggleBtn) {
         const tr = toggleBtn.getBoundingClientRect();
@@ -386,26 +400,29 @@ function buildMountExpression(payload, bridge) {
       return edge;
     };
 
+    // Anchor that ALWAYS moves with the open/close/resize state of the side panel.
+    const getLiveLeftOfBarAnchor = () => {
+      const umRect = getUsageMonitorRect();
+      if (umRect) return Math.min(getPaneRightEdge(), umRect.left - 6);
+      return getPaneRightEdge();
+    };
+
     const positionPill = () => {
       try {
         const pill = root.querySelector('.pill');
         const pillWidth = pill ? pill.getBoundingClientRect().width : 84;
-        const sidebarEdge = getAnchorRightEdge();
-        const um = document.getElementById(UM_ID);
-        let umRect = null;
-        if (um) {
-          const ur = um.getBoundingClientRect();
-          if (ur.width > 0 && ur.left > 80 && ur.top < 80) umRect = ur;
-        }
+        const paneEdge = getPaneRightEdge();
+        const umRect = getUsageMonitorRect();
+        const liveAnchor = umRect ? Math.min(paneEdge, umRect.left - 6) : paneEdge;
 
         let left;
         if (st.topbarMode === 'custom') {
-          left = sidebarEdge - pillWidth - Number(st.topbarOffsetX || 0);
+          const safeOffset = Math.max(0, Number(st.topbarOffsetX || 0));
+          left = liveAnchor - pillWidth - safeOffset;
         } else if (st.topbarMode === 'auto-right') {
-          left = sidebarEdge - pillWidth;
+          left = paneEdge - pillWidth;
         } else {
-          const leftAnchor = umRect ? Math.min(sidebarEdge, umRect.left - 6) : sidebarEdge;
-          left = leftAnchor - pillWidth;
+          left = liveAnchor - pillWidth;
         }
 
         const maxLeft = Math.max(8, window.innerWidth - pillWidth - 8);
@@ -728,10 +745,10 @@ function buildMountExpression(payload, bridge) {
         }
         if (dragState.moved) {
           const pillWidth = pillEl.getBoundingClientRect().width || 84;
-          const sidebarEdge = getAnchorRightEdge();
-          const newLeft = Math.max(120, Math.min(window.innerWidth - pillWidth - 8, dragState.startLeft + dx));
+          const liveAnchor = getLiveLeftOfBarAnchor();
+          const newLeft = Math.max(120, Math.min(liveAnchor - pillWidth, dragState.startLeft + dx));
           st.topbarMode = 'custom';
-          st.topbarOffsetX = Math.round(sidebarEdge - pillWidth - newLeft);
+          st.topbarOffsetX = Math.max(0, Math.round(liveAnchor - pillWidth - newLeft));
           positionPill();
         }
       });
