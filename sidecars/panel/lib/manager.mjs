@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdtempSync,
@@ -179,9 +180,40 @@ function createTempWorkDir(prefix = 'agypull-') {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-function removeDirSafe(dirPath) {
+function clearReadOnlyRecursive(targetPath) {
+  let entries;
+  try {
+    chmodSync(targetPath, 0o777);
+  } catch {
+    // ignore
+  }
+  try {
+    entries = readdirSync(targetPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = join(targetPath, entry.name);
+    if (entry.isDirectory()) {
+      clearReadOnlyRecursive(full);
+    } else {
+      try {
+        chmodSync(full, 0o666);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function removeDirSafe(dirPath, { ignoreErrors = false } = {}) {
   if (!dirPath || !existsSync(dirPath)) return;
-  rmSync(dirPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 });
+  try {
+    clearReadOnlyRecursive(dirPath);
+    rmSync(dirPath, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  } catch (err) {
+    if (!ignoreErrors) throw err;
+  }
 }
 
 function moveDir(src, dst) {
@@ -287,7 +319,7 @@ export async function installFromGitHub({
       depsWarning,
     };
   } finally {
-    removeDirSafe(tempRoot);
+    removeDirSafe(tempRoot, { ignoreErrors: true });
   }
 }
 
@@ -532,7 +564,7 @@ export async function updatePlugin({
     }
     throw err;
   } finally {
-    removeDirSafe(tempRoot);
+    removeDirSafe(tempRoot, { ignoreErrors: true });
   }
 }
 
@@ -699,7 +731,7 @@ export async function convertToGitHubPlugin({
     }
     throw err;
   } finally {
-    removeDirSafe(tempRoot);
+    removeDirSafe(tempRoot, { ignoreErrors: true });
   }
 }
 
