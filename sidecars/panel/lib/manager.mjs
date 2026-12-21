@@ -217,6 +217,14 @@ function removeDirSafe(dirPath, { ignoreErrors = false } = {}) {
 }
 
 function moveDir(src, dst) {
+  renameSync(src, dst);
+}
+
+/**
+ * Safely move a freshly created temp/staging directory (never a live plugin directory)
+ * to a destination, supporting cross-drive fallback via copy + cleanup.
+ */
+function moveDirSafeOrCopy(src, dst) {
   try {
     renameSync(src, dst);
   } catch (err) {
@@ -226,6 +234,17 @@ function moveDir(src, dst) {
       return;
     }
     throw err;
+  }
+}
+
+function restoreFromBackupIfInvalid(backupDir, targetDir) {
+  if (!backupDir || !existsSync(backupDir)) return;
+  if (!existsSync(targetDir) || !validatePluginDir(targetDir).valid) {
+    try {
+      copyDirInPlace(backupDir, targetDir);
+    } catch {
+      // leave backupDir intact for manual recovery
+    }
   }
 }
 
@@ -335,7 +354,7 @@ export async function installFromGitHub({
       }
     }
 
-    moveDir(tempCloneDir, targetDir);
+    moveDirSafeOrCopy(tempCloneDir, targetDir);
 
     const gitInfo = await getLocalGitInfo(targetDir);
     const now = new Date().toISOString();
@@ -524,13 +543,22 @@ export async function updatePlugin({
     cpSync(plugin.path, backupDir, { recursive: true, preserveTimestamps: true });
     backupCreated = true;
 
-    // 6. Attempt atomic swap; if locked, stage for restart
+    // 6. Apply update:
+    // For running self-updates or cross-drive temp dirs (EXDEV), always use safe in-place
+    // overlay so a live plugin directory is NEVER partially deleted.
     const oldParkedDir = join(tempRoot, 'old-parked');
-    try {
+    let usedInPlace = false;
+    let skippedFiles = [];
+    if (plugin.isSelf) {
+      const inPlace = copyDirInPlace(tempNewDir, plugin.path);
+      removeDirSafe(tempNewDir, { ignoreErrors: true });
+      usedInPlace = true;
+      skippedFiles = inPlace.skippedFiles;
+    } else try {
       moveDir(plugin.path, oldParkedDir);
       movedOldToBackup = true;
       moveDir(tempNewDir, plugin.path);
-      removeDirSafe(oldParkedDir);
+      removeDirSafe(oldParkedDir, { ignoreErrors: true });
     } catch (swapErr) {
       if (movedOldToBackup && !existsSync(plugin.path) && existsSync(oldParkedDir)) {
         // Restore immediately
@@ -541,84 +569,62 @@ export async function updatePlugin({
         }
       }
 
-      if (isLockError(swapErr)) {
-        // Fallback: overwrite files in-place (works on Windows when a running Node MCP server
-        // holds the directory handle so renameSync fails with EPERM, yet files stay writable).
+      if (swapErr?.code === 'EXDEV' || isLockError(swapErr)) {
+        // Fallback: overwrite files in-place (safe across drives and when a running Node MCP
+        // server holds the directory handle so renameSync fails with EPERM/EXDEV).
         try {
           const inPlace = copyDirInPlace(tempNewDir, plugin.path);
           removeDirSafe(tempNewDir, { ignoreErrors: true });
-          const newGitInfo = await getLocalGitInfo(plugin.path);
-          const now = new Date().toISOString();
+          usedInPlace = true;
+          skippedFiles = inPlace.skippedFiles;
+        } catch {
+          // Truly locked — fall back to staging below
+        }
+      }
+
+      if (!usedInPlace) {
+        if (isLockError(swapErr) || swapErr?.code === 'EXDEV') {
+          const stagingDir = join(
+            getStagingDir(dataDir),
+            `${plugin.scope}-${sanitizeDirName(plugin.dirName)}`
+          );
+          removeDirSafe(stagingDir);
+          moveDirSafeOrCopy(tempNewDir, stagingDir);
+          const stagedGit = await getLocalGitInfo(stagingDir);
           const state = readState(dataDir);
-          const existing = state.plugins[plugin.id] || {};
-          state.plugins[plugin.id] = {
-            ...existing,
-            managedByAgyPull: true,
+          state.pendingUpdates[plugin.id] = {
+            stagedPath: stagingDir,
+            targetPath: plugin.path,
+            scope: plugin.scope,
+            dirName: plugin.dirName,
             repoSlug: plugin.repoSlug,
             repoUrl: plugin.repoUrl,
             repoWebUrl: plugin.repoWebUrl,
-            ref: plugin.branch || newGitInfo.branch || '',
+            ref: plugin.branch || stagedGit.branch || '',
+            commitSha: stagedGit.commitSha || '',
             previousCommitSha: plugin.commitSha || '',
-            commitSha: newGitInfo.commitSha || '',
-            latestCommitSha: newGitInfo.commitSha || '',
-            updatedAt: now,
-            lastCheckedAt: now,
+            stagedAt: new Date().toISOString(),
           };
-          delete state.pendingUpdates[plugin.id];
           writeState(state, dataDir);
 
           return {
             ok: true,
-            pendingRestart: false,
-            inPlace: true,
+            pendingRestart: true,
             pluginId: plugin.id,
-            previousShortSha: plugin.shortSha,
-            shortSha: newGitInfo.shortSha || '',
+            shortSha: stagedGit.shortSha || '',
             restoredConfigs,
-            skippedFiles: inPlace.skippedFiles,
-            backupDir,
-            message: `已热覆盖更新至 ${newGitInfo.shortSha || '最新版本'}${
-              restoredConfigs.length ? `（已保留 ${restoredConfigs.length} 个本地配置）` : ''
-            }`,
+            message: '目标插件文件正在被占用，新版本已暂存，请重启 Antigravity 后生效。',
           };
-        } catch {
-          // Truly locked — fall back to staging
         }
 
-        const stagingDir = join(
-          getStagingDir(dataDir),
-          `${plugin.scope}-${sanitizeDirName(plugin.dirName)}`
-        );
-        removeDirSafe(stagingDir);
-        moveDir(tempNewDir, stagingDir);
-        const stagedGit = await getLocalGitInfo(stagingDir);
-        const state = readState(dataDir);
-        state.pendingUpdates[plugin.id] = {
-          stagedPath: stagingDir,
-          targetPath: plugin.path,
-          scope: plugin.scope,
-          dirName: plugin.dirName,
-          repoSlug: plugin.repoSlug,
-          repoUrl: plugin.repoUrl,
-          repoWebUrl: plugin.repoWebUrl,
-          ref: plugin.branch || stagedGit.branch || '',
-          commitSha: stagedGit.commitSha || '',
-          previousCommitSha: plugin.commitSha || '',
-          stagedAt: new Date().toISOString(),
-        };
-        writeState(state, dataDir);
-
-        return {
-          ok: true,
-          pendingRestart: true,
-          pluginId: plugin.id,
-          shortSha: stagedGit.shortSha || '',
-          restoredConfigs,
-          message: '目标插件文件正在被占用，新版本已暂存，请重启 Antigravity 后生效。',
-        };
+        restoreFromBackupIfInvalid(backupDir, plugin.path);
+        throw new GitError('UPDATE_ROLLBACK', `更新失败并已自动回滚到原版本：${swapErr.message}`);
       }
+    }
 
-      throw new GitError('UPDATE_ROLLBACK', `更新失败并已自动回滚到原版本：${swapErr.message}`);
+    if (!validatePluginDir(plugin.path).valid) {
+      restoreFromBackupIfInvalid(backupDir, plugin.path);
+      throw new GitError('UPDATE_ROLLBACK', '更新后插件清单异常，已从备份自动恢复。');
     }
 
     const newGitInfo = await getLocalGitInfo(plugin.path);
@@ -644,23 +650,20 @@ export async function updatePlugin({
     return {
       ok: true,
       pendingRestart: false,
+      inPlace: usedInPlace,
       pluginId: plugin.id,
       previousShortSha: plugin.shortSha,
       shortSha: newGitInfo.shortSha || '',
       restoredConfigs,
+      skippedFiles,
       backupDir,
-      message: `已更新至 ${newGitInfo.shortSha || '最新版本'}${
+      message: `${usedInPlace ? '已热覆盖更新至' : '已更新至'} ${newGitInfo.shortSha || '最新版本'}${
         restoredConfigs.length ? `（已保留 ${restoredConfigs.length} 个本地配置）` : ''
       }`,
     };
   } catch (err) {
-    // If backup was created and target seems broken/missing, rollback
-    if (backupCreated && !existsSync(plugin.path) && existsSync(backupDir)) {
-      try {
-        cpSync(backupDir, plugin.path, { recursive: true, preserveTimestamps: true });
-      } catch {
-        // leave backupDir intact for manual recovery
-      }
+    if (backupCreated) {
+      restoreFromBackupIfInvalid(backupDir, plugin.path);
     }
     throw err;
   } finally {
@@ -754,7 +757,7 @@ export async function convertToGitHubPlugin({
         }
       }
 
-      if (isLockError(swapErr)) {
+      if (swapErr?.code === 'EXDEV' || isLockError(swapErr)) {
         // Fallback: overwrite files in-place (works on Windows when a running Node MCP server
         // holds the directory handle so renameSync fails with EPERM, yet files stay writable).
         try {
@@ -807,7 +810,7 @@ export async function convertToGitHubPlugin({
           `${plugin.scope}-${sanitizeDirName(plugin.dirName)}`
         );
         removeDirSafe(stagingDir);
-        moveDir(tempNewDir, stagingDir);
+        moveDirSafeOrCopy(tempNewDir, stagingDir);
         const stagedGit = await getLocalGitInfo(stagingDir);
         const state = readState(dataDir);
         state.pendingUpdates[plugin.id] = {
