@@ -974,35 +974,53 @@ function buildMountExpression(payload, bridge) {
     if (!window.__agypullTopbarResizeBound) {
       window.__agypullTopbarResizeBound = true;
       let rafId = 0;
+      const syncNow = () => {
+        if (!document.getElementById(ID)) {
+          window.__agypullTopbarResizeBound = false;
+          return;
+        }
+        window.__agypullPositionPill?.();
+      };
       const schedulePosition = () => {
         if (rafId) return;
         rafId = requestAnimationFrame(() => {
           rafId = 0;
-          if (!document.getElementById(ID)) {
-            window.__agypullTopbarResizeBound = false;
-            return;
-          }
-          window.__agypullPositionPill?.();
+          syncNow();
         });
       };
-      window.addEventListener('resize', schedulePosition);
+
+      const bindUmObserver = () => {
+        const um = document.getElementById(UM_ID);
+        if (!um) return;
+        if (window.__agypullRO && !um.__agypullObserved) {
+          um.__agypullObserved = true;
+          window.__agypullRO.observe(um);
+        }
+        if (typeof MutationObserver === 'function' && !um.__agypullAttrObserved) {
+          um.__agypullAttrObserved = true;
+          const attrMo = new MutationObserver(syncNow);
+          attrMo.observe(um, { attributes: true, attributeFilter: ['style', 'class'] });
+        }
+      };
+
+      window.addEventListener('resize', syncNow);
+      window.addEventListener('pointermove', (e) => {
+        if (e.buttons === 1) syncNow();
+      }, { passive: true });
       if (typeof ResizeObserver === 'function') {
-        const ro = new ResizeObserver(schedulePosition);
+        const ro = new ResizeObserver(syncNow);
         ro.observe(document.documentElement);
         window.__agypullRO = ro;
       }
       if (typeof MutationObserver === 'function') {
         const mo = new MutationObserver(() => {
-          const um = document.getElementById(UM_ID);
-          if (um && window.__agypullRO && !um.__agypullObserved) {
-            um.__agypullObserved = true;
-            window.__agypullRO.observe(um);
-          }
+          bindUmObserver();
           schedulePosition();
         });
         mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
         window.__agypullMO = mo;
       }
+      bindUmObserver();
     }
 
     return { mounted: true };
