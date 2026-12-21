@@ -80,6 +80,22 @@
           <input id="auto-deps-checkbox" type="checkbox" />
           <span>检测到 package.json 时自动安装依赖</span>
         </label>
+        <div class="options-grid">
+          <label class="checkbox-row">
+            <input id="auto-check-checkbox" type="checkbox" />
+            <span>自动检测更新</span>
+          </label>
+          <select id="auto-interval-select" class="input select" aria-label="检测间隔">
+            <option value="30">每 30 分钟</option>
+            <option value="60">每 1 小时</option>
+            <option value="360">每 6 小时</option>
+            <option value="1440">每 24 小时</option>
+          </select>
+        </div>
+        <label class="checkbox-row">
+          <input id="auto-update-checkbox" type="checkbox" />
+          <span>发现新版本后自动更新</span>
+        </label>
       </div>
 
       <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>

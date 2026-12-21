@@ -23,6 +23,9 @@ const el = {
   projectRootInput: document.getElementById('project-root-input'),
   saveProjectBtn: document.getElementById('save-project-btn'),
   autoDepsCheckbox: document.getElementById('auto-deps-checkbox'),
+  autoCheckCheckbox: document.getElementById('auto-check-checkbox'),
+  autoIntervalSelect: document.getElementById('auto-interval-select'),
+  autoUpdateCheckbox: document.getElementById('auto-update-checkbox'),
   checkAllBtn: document.getElementById('check-all-btn'),
   banner: document.getElementById('status-banner'),
   summaryText: document.getElementById('summary-text'),
@@ -238,6 +241,15 @@ async function loadState() {
     state.proxy = data.proxy || {};
     if (el.topbarToggle) {
       el.topbarToggle.checked = Boolean(data.showTopbar);
+    }
+    if (el.autoCheckCheckbox) {
+      el.autoCheckCheckbox.checked = Boolean(data.autoCheckUpdates);
+    }
+    if (el.autoUpdateCheckbox) {
+      el.autoUpdateCheckbox.checked = Boolean(data.autoUpdate);
+    }
+    if (el.autoIntervalSelect && data.autoCheckIntervalMin) {
+      el.autoIntervalSelect.value = String(data.autoCheckIntervalMin);
     }
     if (el.projectRootInput && !el.projectRootInput.value) {
       el.projectRootInput.value = state.projectRoot;
@@ -474,6 +486,25 @@ if (el.topbarToggle) {
     }
   });
 }
+
+async function saveAutoUpdateSettings() {
+  try {
+    const res = await api('/api/auto-update-settings', 'POST', {
+      autoCheckUpdates: Boolean(el.autoCheckCheckbox?.checked),
+      autoUpdate: Boolean(el.autoUpdateCheckbox?.checked),
+      autoCheckIntervalMin: Number(el.autoIntervalSelect?.value || 60),
+    });
+    if (el.autoCheckCheckbox) el.autoCheckCheckbox.checked = Boolean(res.autoCheckUpdates);
+    if (el.autoUpdateCheckbox) el.autoUpdateCheckbox.checked = Boolean(res.autoUpdate);
+    showBanner('已保存自动更新设置。', 'success', 2000);
+  } catch (err) {
+    showBanner(err.message, 'error');
+  }
+}
+
+el.autoCheckCheckbox?.addEventListener('change', saveAutoUpdateSettings);
+el.autoUpdateCheckbox?.addEventListener('change', saveAutoUpdateSettings);
+el.autoIntervalSelect?.addEventListener('change', saveAutoUpdateSettings);
 
 el.optionsToggle.addEventListener('click', () => {
   const next = el.optionsDrawer.hidden;

@@ -122,13 +122,32 @@ export function getStateFilePath(dataDir) {
 export function readState(dataDir) {
   const filePath = getStateFilePath(dataDir);
   if (!existsSync(filePath)) {
-    return { projectRoot: '', showTopbar: false, plugins: {}, pendingUpdates: {} };
+    return {
+      projectRoot: '',
+      showTopbar: false,
+      autoCheckUpdates: true,
+      autoUpdate: false,
+      autoCheckIntervalMin: 60,
+      lastAutoCheckAt: '',
+      plugins: {},
+      pendingUpdates: {},
+    };
   }
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    const rawInterval = Number(parsed.autoCheckIntervalMin);
+    const autoCheckIntervalMin =
+      Number.isFinite(rawInterval) && rawInterval >= 10 && rawInterval <= 1440
+        ? Math.round(rawInterval)
+        : 60;
     return {
       projectRoot: typeof parsed.projectRoot === 'string' ? parsed.projectRoot : '',
       showTopbar: Boolean(parsed.showTopbar),
+      autoCheckUpdates:
+        typeof parsed.autoCheckUpdates === 'boolean' ? parsed.autoCheckUpdates : true,
+      autoUpdate: Boolean(parsed.autoUpdate),
+      autoCheckIntervalMin,
+      lastAutoCheckAt: typeof parsed.lastAutoCheckAt === 'string' ? parsed.lastAutoCheckAt : '',
       plugins: parsed.plugins && typeof parsed.plugins === 'object' ? parsed.plugins : {},
       pendingUpdates:
         parsed.pendingUpdates && typeof parsed.pendingUpdates === 'object'
@@ -136,7 +155,16 @@ export function readState(dataDir) {
           : {},
     };
   } catch {
-    return { projectRoot: '', showTopbar: false, plugins: {}, pendingUpdates: {} };
+    return {
+      projectRoot: '',
+      showTopbar: false,
+      autoCheckUpdates: true,
+      autoUpdate: false,
+      autoCheckIntervalMin: 60,
+      lastAutoCheckAt: '',
+      plugins: {},
+      pendingUpdates: {},
+    };
   }
 }
 

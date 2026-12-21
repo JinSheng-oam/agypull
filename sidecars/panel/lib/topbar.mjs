@@ -251,6 +251,8 @@ function buildMountExpression(payload, bridge) {
     total: Number(payload?.total ?? plugins.length),
     updates: Number(payload?.updates || 0),
     pendingRestart: Number(payload?.pendingRestart || 0),
+    autoCheckUpdates: Boolean(payload?.autoCheckUpdates ?? true),
+    autoUpdate: Boolean(payload?.autoUpdate),
     bridgePort: Number(bridge?.port || 0),
     bridgeToken: String(bridge?.token || ''),
     plugins: plugins.slice(0, 50).map((p) => ({
@@ -350,6 +352,8 @@ function buildMountExpression(payload, bridge) {
         total: payload.total,
         updates: payload.updates,
         pendingRestart: payload.pendingRestart,
+        autoCheckUpdates: payload.autoCheckUpdates,
+        autoUpdate: payload.autoUpdate,
       };
       document.body.appendChild(host);
     } else {
@@ -357,6 +361,8 @@ function buildMountExpression(payload, bridge) {
       host.__state.total = payload.total;
       host.__state.updates = payload.updates;
       host.__state.pendingRestart = payload.pendingRestart;
+      host.__state.autoCheckUpdates = payload.autoCheckUpdates;
+      host.__state.autoUpdate = payload.autoUpdate;
     }
 
     const st = host.__state;
@@ -404,6 +410,8 @@ function buildMountExpression(payload, bridge) {
       st.total = st.plugins.length;
       st.updates = st.plugins.filter((p) => p.updateAvailable).length;
       st.pendingRestart = st.plugins.filter((p) => p.pendingRestart).length;
+      if (typeof data.autoCheckUpdates === 'boolean') st.autoCheckUpdates = data.autoCheckUpdates;
+      if (typeof data.autoUpdate === 'boolean') st.autoUpdate = data.autoUpdate;
       renderPill();
       renderPopover();
     };
@@ -445,6 +453,10 @@ function buildMountExpression(payload, bridge) {
       }
       const installBtn = root.querySelector('#pop-install-btn');
       if (installBtn) installBtn.disabled = st.busy;
+      const autoCheckEl = root.querySelector('#pop-auto-check');
+      if (autoCheckEl) autoCheckEl.checked = Boolean(st.autoCheckUpdates);
+      const autoUpdateEl = root.querySelector('#pop-auto-update');
+      if (autoUpdateEl) autoUpdateEl.checked = Boolean(st.autoUpdate);
 
       const bannerEl = root.querySelector('#pop-banner');
       if (bannerEl) {
@@ -578,6 +590,9 @@ function buildMountExpression(payload, bridge) {
           '.icon-btn:hover:not(:disabled) { background: ' + c.cardBg + '; }' +
           '.icon-btn:disabled { opacity: 0.5; cursor: not-allowed; }' +
           '.install-bar { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid ' + c.border + '; }' +
+          '.auto-bar { display: flex; align-items: center; gap: 14px; padding: 6px 12px; border-bottom: 1px solid ' + c.border + '; font-size: 11px; color: ' + c.muted + '; }' +
+          '.auto-toggle { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }' +
+          '.auto-toggle input { margin: 0; cursor: pointer; }' +
           '.in-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border-radius: 7px; border: 1px solid ' + c.border + '; background: ' + c.cardBg + '; color: ' + c.fg + '; font-family: inherit; font-size: 12px; outline: none; }' +
           '.in-input:focus { border-color: ' + c.accent + '; }' +
           '.banner { margin: 8px 10px 0; padding: 6px 9px; border-radius: 7px; font-size: 11.5px; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; word-break: break-word; }' +
@@ -638,6 +653,10 @@ function buildMountExpression(payload, bridge) {
               '<input id="pop-repo-input" class="in-input" type="text" placeholder="owner/repo 或 GitHub URL" spellcheck="false" />' +
               '<button id="pop-install-btn" class="act primary" type="submit" style="height:28px;padding:0 11px;font-size:12px;">安装</button>' +
             '</form>' +
+            '<div class="auto-bar">' +
+              '<label class="auto-toggle"><input id="pop-auto-check" type="checkbox" /><span>自动检测更新</span></label>' +
+              '<label class="auto-toggle"><input id="pop-auto-update" type="checkbox" /><span>自动更新</span></label>' +
+            '</div>' +
             '<div id="pop-banner" class="banner" hidden></div>' +
             '<div class="pop-body"></div>' +
           '</div>' +
@@ -691,6 +710,29 @@ function buildMountExpression(payload, bridge) {
           await refreshState();
           setBanner('已安装 ' + res.name + (res.shortSha ? ' (' + res.shortSha + ')' : '') + (res.depsWarning ? '，' + res.depsWarning : ''), res.depsWarning ? 'warning' : 'success');
         }, '正在拉取并校验 ' + repoUrl + '...');
+      });
+
+      root.querySelector('#pop-auto-check')?.addEventListener('change', (e) => {
+        const autoCheckUpdates = Boolean(e.target.checked);
+        void api('/api/auto-update-settings', 'POST', { autoCheckUpdates })
+          .then((res) => {
+            st.autoCheckUpdates = Boolean(res.autoCheckUpdates);
+            st.autoUpdate = Boolean(res.autoUpdate);
+            setBanner(st.autoCheckUpdates ? '已开启自动检测更新。' : '已关闭自动检测更新。', 'success');
+          })
+          .catch((err) => setBanner(err.message, 'error'));
+      });
+
+      root.querySelector('#pop-auto-update')?.addEventListener('change', (e) => {
+        const autoUpdate = Boolean(e.target.checked);
+        void api('/api/auto-update-settings', 'POST', { autoUpdate })
+          .then((res) => {
+            st.autoCheckUpdates = Boolean(res.autoCheckUpdates);
+            st.autoUpdate = Boolean(res.autoUpdate);
+            renderPopover();
+            setBanner(st.autoUpdate ? '已开启自动更新（同时开启自动检测）。' : '已关闭自动更新。', 'success');
+          })
+          .catch((err) => setBanner(err.message, 'error'));
       });
 
       root.querySelector('.pop-body').addEventListener('change', (e) => {

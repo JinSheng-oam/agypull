@@ -65,12 +65,74 @@ function isAllowedRequest(req) {
 
 async function getPluginSummary() {
   const scan = await scanAllPlugins();
+  const st = readState();
   return {
     total: scan.plugins.length,
     updates: scan.plugins.filter((p) => p.updateAvailable).length,
     pendingRestart: scan.plugins.filter((p) => p.pendingRestart).length,
+    autoCheckUpdates: Boolean(st.autoCheckUpdates),
+    autoUpdate: Boolean(st.autoUpdate),
+    autoCheckIntervalMin: st.autoCheckIntervalMin,
+    lastAutoCheckAt: st.lastAutoCheckAt || '',
     plugins: scan.plugins,
   };
+}
+
+let autoCheckTimer = null;
+let autoCheckBootTimer = null;
+let autoCheckInFlight = false;
+
+async function runAutoUpdateCycle() {
+  if (autoCheckInFlight) return;
+  const st = readState();
+  if (!st.autoCheckUpdates && !st.autoUpdate) return;
+  autoCheckInFlight = true;
+  try {
+    const checkRes = await checkAllUpdates();
+    const nextState = readState();
+    nextState.lastAutoCheckAt = new Date().toISOString();
+    writeState(nextState);
+
+    if (nextState.autoUpdate && checkRes.updatesCount > 0) {
+      const toUpdate = (checkRes.results || []).filter((r) => r.ok && r.updateAvailable && r.pluginId);
+      for (const item of toUpdate) {
+        try {
+          await updatePlugin({ pluginId: item.pluginId, autoInstallDeps: true });
+        } catch {
+          // keep other plugins updating; errors stay visible on manual check
+        }
+      }
+    }
+    await refreshTopbarIfEnabled();
+  } catch {
+    // non-fatal background check
+  } finally {
+    autoCheckInFlight = false;
+  }
+}
+
+function scheduleAutoCheck() {
+  if (autoCheckTimer) {
+    clearInterval(autoCheckTimer);
+    autoCheckTimer = null;
+  }
+  if (autoCheckBootTimer) {
+    clearTimeout(autoCheckBootTimer);
+    autoCheckBootTimer = null;
+  }
+  const st = readState();
+  if (!st.autoCheckUpdates && !st.autoUpdate) return;
+
+  const intervalMs = Math.max(10, Math.min(1440, st.autoCheckIntervalMin || 60)) * 60_000;
+  autoCheckBootTimer = setTimeout(() => {
+    void runAutoUpdateCycle();
+  }, 20_000);
+  autoCheckBootTimer.unref?.();
+
+  autoCheckTimer = setInterval(() => {
+    void runAutoUpdateCycle();
+  }, intervalMs);
+  autoCheckTimer.unref?.();
 }
 
 async function refreshTopbarIfEnabled() {
@@ -131,7 +193,38 @@ async function dispatchApi(pathname, method, body, req) {
         git,
         proxy: getActiveProxySummary(),
         showTopbar: Boolean(st.showTopbar),
+        autoCheckUpdates: Boolean(st.autoCheckUpdates),
+        autoUpdate: Boolean(st.autoUpdate),
+        autoCheckIntervalMin: st.autoCheckIntervalMin,
+        lastAutoCheckAt: st.lastAutoCheckAt || '',
         ...scan,
+      });
+    }
+
+    if (pathname === '/api/auto-update-settings' && method === 'POST') {
+      const st = readState();
+      if (typeof body?.autoCheckUpdates === 'boolean') {
+        st.autoCheckUpdates = body.autoCheckUpdates;
+      }
+      if (typeof body?.autoUpdate === 'boolean') {
+        st.autoUpdate = body.autoUpdate;
+        if (st.autoUpdate) st.autoCheckUpdates = true;
+      }
+      if (body?.autoCheckIntervalMin !== undefined) {
+        const mins = Number(body.autoCheckIntervalMin);
+        if (Number.isFinite(mins) && mins >= 10 && mins <= 1440) {
+          st.autoCheckIntervalMin = Math.round(mins);
+        }
+      }
+      writeState(st);
+      scheduleAutoCheck();
+      await refreshTopbarIfEnabled();
+      return jsonPayload({
+        ok: true,
+        autoCheckUpdates: Boolean(st.autoCheckUpdates),
+        autoUpdate: Boolean(st.autoUpdate),
+        autoCheckIntervalMin: st.autoCheckIntervalMin,
+        lastAutoCheckAt: st.lastAutoCheckAt || '',
       });
     }
 
@@ -232,6 +325,7 @@ async function dispatchApi(pathname, method, body, req) {
 
 const ROUTES = [
   { path: '/api/state', method: 'GET' },
+  { path: '/api/auto-update-settings', method: 'POST' },
   { path: '/api/topbar', method: 'POST' },
   { path: '/api/project-root', method: 'POST' },
   { path: '/api/install', method: 'POST' },
@@ -296,6 +390,7 @@ async function startWithSidecarSdk() {
   }
 
   app.run();
+  scheduleAutoCheck();
   if (readState().showTopbar) {
     startTopbarLoop(getPluginSummary, dispatchApi);
   }
