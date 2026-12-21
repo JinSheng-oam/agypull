@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.local.*
+.env
+.env.local
+.env.*.local
+tmp/
+backups/
+staging/

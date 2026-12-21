@@ -1,0 +1,633 @@
+import { spawn } from 'node:child_process';
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import {
+  cloneRepository,
+  getLocalGitInfo,
+  getRemoteHead,
+  GitError,
+  parseGitHubInput,
+} from './github.mjs';
+import {
+  ensureDir,
+  getBackupsDir,
+  getGlobalPluginsDir,
+  getProjectPluginsDir,
+  getStagingDir,
+  isDirectChildOf,
+  isValidDirName,
+  makePluginKey,
+  readState,
+  sanitizeDirName,
+  writeState,
+} from './paths.mjs';
+import { detectPackageDependencies, scanAllPlugins, validatePluginDir } from './scanner.mjs';
+
+const LOCK_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
+
+const LOCAL_CONFIG_PATTERNS = [
+  /^\.env$/i,
+  /^\.env\.local$/i,
+  /^\.env\..+\.local$/i,
+  /^config\.local\..+$/i,
+  /^settings\.local\..+$/i,
+  /\.local\.json$/i,
+  /\.local\.ya?ml$/i,
+  /\.local\.toml$/i,
+];
+
+function isLocalConfigFile(filename) {
+  return LOCAL_CONFIG_PATTERNS.some((re) => re.test(filename));
+}
+
+function collectLocalConfigFiles(dir, relBase = '', out = []) {
+  if (!existsSync(dir)) return out;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    const rel = relBase ? join(relBase, entry.name) : entry.name;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectLocalConfigFiles(full, rel, out);
+    } else if (entry.isFile() && isLocalConfigFile(entry.name)) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+function restoreLocalConfigFiles(backupDir, targetDir) {
+  const relFiles = collectLocalConfigFiles(backupDir);
+  const restored = [];
+  for (const rel of relFiles) {
+    const src = join(backupDir, rel);
+    const dst = join(targetDir, rel);
+    try {
+      ensureDir(dirname(dst));
+      cpSync(src, dst, { force: true });
+      restored.push(rel);
+    } catch {
+      // best effort
+    }
+  }
+  return restored;
+}
+
+function isLockError(err) {
+  return Boolean(err && LOCK_ERROR_CODES.has(err.code));
+}
+
+/**
+ * Safely locate npm-cli.js so we can invoke it via `process.execPath` with `shell: false`.
+ */
+function findNpmCliJs() {
+  if (process.env.npm_execpath && existsSync(process.env.npm_execpath)) {
+    return process.env.npm_execpath;
+  }
+  const nodeDir = dirname(process.execPath);
+  const candidates = [
+    join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return '';
+}
+
+export function runNpmInstall(pluginDir, { timeoutMs = 120_000 } = {}) {
+  const npmCli = findNpmCliJs();
+  if (!npmCli) {
+    return Promise.reject(new Error('未找到 npm-cli.js，请手动进入插件目录执行 npm install。'));
+  }
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    let stderr = '';
+    let timedOut = false;
+    const child = spawn(
+      process.execPath,
+      [npmCli, 'install', '--omit=dev', '--no-audit', '--no-fund'],
+      {
+        cwd: pluginDir,
+        env: { ...process.env },
+        shell: false,
+        windowsHide: true,
+      }
+    );
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stderr?.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      rejectPromise(new Error(`依赖安装失败：${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        rejectPromise(new Error('依赖安装超时。'));
+      } else if (code !== 0) {
+        rejectPromise(new Error(`npm install 失败（退出码 ${code}）：${stderr.trim().slice(0, 300)}`));
+      } else {
+        resolvePromise({ ok: true });
+      }
+    });
+  });
+}
+
+function getScopeBaseDir(scope, { globalDir, projectRoot }) {
+  if (scope === 'project') {
+    if (!projectRoot || !String(projectRoot).trim()) {
+      throw new GitError('NO_PROJECT_ROOT', '请先设置当前项目目录，再安装到「项目」。');
+    }
+    const dir = getProjectPluginsDir(projectRoot);
+    if (!existsSync(resolve(projectRoot))) {
+      throw new GitError('NO_PROJECT_ROOT', `项目目录不存在：${projectRoot}`);
+    }
+    return ensureDir(dir);
+  }
+  return ensureDir(getGlobalPluginsDir(globalDir));
+}
+
+function createTempWorkDir(prefix = 'agypull-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function removeDirSafe(dirPath) {
+  if (!dirPath || !existsSync(dirPath)) return;
+  rmSync(dirPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 });
+}
+
+function moveDir(src, dst) {
+  try {
+    renameSync(src, dst);
+  } catch (err) {
+    if (err?.code === 'EXDEV') {
+      cpSync(src, dst, { recursive: true, preserveTimestamps: true });
+      removeDirSafe(src);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function installFromGitHub({
+  repoUrl,
+  ref = '',
+  scope = 'global',
+  autoInstallDeps = false,
+  globalDir,
+  projectRoot,
+  dataDir,
+  cloneFn = cloneRepository,
+  npmInstallFn = runNpmInstall,
+}) {
+  const parsed = parseGitHubInput(repoUrl, ref);
+  const baseDir = getScopeBaseDir(scope === 'project' ? 'project' : 'global', {
+    globalDir,
+    projectRoot,
+  });
+
+  const tempRoot = createTempWorkDir('agypull-install-');
+  const tempCloneDir = join(tempRoot, 'repo');
+
+  try {
+    await cloneFn(parsed.url, tempCloneDir, { ref: parsed.ref });
+
+    const validation = validatePluginDir(tempCloneDir);
+    if (!validation.valid) {
+      throw new GitError('INVALID_PLUGIN', `目标仓库不是合法的 Antigravity 插件：${validation.reason}`);
+    }
+
+    const dirName = sanitizeDirName(validation.manifest.name || parsed.repo, parsed.repo);
+    if (!isValidDirName(dirName)) {
+      throw new GitError('INVALID_PATH', `插件目录名不合法：${dirName}`);
+    }
+
+    const targetDir = join(baseDir, dirName);
+    if (!isDirectChildOf(baseDir, targetDir)) {
+      throw new GitError('INVALID_PATH', '目标路径超出插件目录范围。');
+    }
+
+    if (existsSync(targetDir)) {
+      throw new GitError(
+        'ALREADY_EXISTS',
+        `插件目录已存在：${dirName}。如需更新，请在列表中点击「更新」。`
+      );
+    }
+
+    let depsInstalled = false;
+    let depsWarning = '';
+    if (validation.hasDependencies) {
+      if (autoInstallDeps) {
+        await npmInstallFn(tempCloneDir);
+        depsInstalled = true;
+      } else {
+        depsWarning = `检测到 package.json 含 ${validation.dependencyCount} 个依赖，请确认是否需要安装依赖。`;
+      }
+    }
+
+    moveDir(tempCloneDir, targetDir);
+
+    const gitInfo = await getLocalGitInfo(targetDir);
+    const now = new Date().toISOString();
+    const state = readState(dataDir);
+    const key = makePluginKey(scope === 'project' ? 'project' : 'global', targetDir);
+    state.plugins[key] = {
+      managedByAgyPull: true,
+      repoSlug: parsed.slug,
+      repoUrl: parsed.url,
+      repoWebUrl: parsed.webUrl,
+      ref: parsed.ref || gitInfo.branch || '',
+      commitSha: gitInfo.commitSha || '',
+      latestCommitSha: gitInfo.commitSha || '',
+      installedAt: now,
+      updatedAt: now,
+      lastCheckedAt: now,
+    };
+    writeState(state, dataDir);
+
+    return {
+      ok: true,
+      dirName,
+      path: targetDir,
+      scope: scope === 'project' ? 'project' : 'global',
+      name: validation.manifest.displayName || validation.manifest.name || dirName,
+      repoSlug: parsed.slug,
+      shortSha: gitInfo.shortSha || '',
+      hasDependencies: validation.hasDependencies,
+      dependencyCount: validation.dependencyCount,
+      depsInstalled,
+      depsWarning,
+    };
+  } finally {
+    removeDirSafe(tempRoot);
+  }
+}
+
+export async function checkPluginUpdate({
+  pluginId,
+  globalDir,
+  projectRoot,
+  dataDir,
+  remoteHeadFn = getRemoteHead,
+}) {
+  const scan = await scanAllPlugins({ globalDir, projectRoot, dataDir });
+  const plugin = scan.plugins.find((p) => p.id === pluginId);
+  if (!plugin) {
+    throw new GitError('NOT_FOUND', '未找到目标插件。');
+  }
+  if (!plugin.repoUrl) {
+    return {
+      ok: true,
+      pluginId: plugin.id,
+      status: 'unmanaged',
+      updateAvailable: false,
+      message: '本地/未托管插件，无关联 GitHub 仓库。',
+    };
+  }
+
+  const remote = await remoteHeadFn(plugin.repoUrl, plugin.branch || '');
+  const now = new Date().toISOString();
+  const state = readState(dataDir);
+  const existing = state.plugins[plugin.id] || {
+    managedByAgyPull: plugin.sourceType === 'managed',
+    repoSlug: plugin.repoSlug,
+    repoUrl: plugin.repoUrl,
+    repoWebUrl: plugin.repoWebUrl,
+    ref: plugin.branch || '',
+    commitSha: plugin.commitSha || '',
+  };
+  state.plugins[plugin.id] = {
+    ...existing,
+    latestCommitSha: remote.commitSha,
+    lastCheckedAt: now,
+  };
+  writeState(state, dataDir);
+
+  const updateAvailable = Boolean(plugin.commitSha && remote.commitSha !== plugin.commitSha);
+  return {
+    ok: true,
+    pluginId: plugin.id,
+    status: updateAvailable ? 'update-available' : 'up-to-date',
+    updateAvailable,
+    currentShortSha: plugin.shortSha,
+    latestCommitSha: remote.commitSha,
+    latestShortSha: remote.shortSha,
+    message: updateAvailable
+      ? `发现新版本 ${remote.shortSha}`
+      : `已是最新 (${plugin.shortSha || remote.shortSha})`,
+  };
+}
+
+export async function checkAllUpdates({
+  globalDir,
+  projectRoot,
+  dataDir,
+  remoteHeadFn = getRemoteHead,
+}) {
+  const scan = await scanAllPlugins({ globalDir, projectRoot, dataDir });
+  const targets = scan.plugins.filter((p) => Boolean(p.repoUrl));
+  const results = [];
+  let updatesCount = 0;
+
+  for (const plugin of targets) {
+    try {
+      const res = await checkPluginUpdate({
+        pluginId: plugin.id,
+        globalDir,
+        projectRoot,
+        dataDir,
+        remoteHeadFn,
+      });
+      if (res.updateAvailable) updatesCount++;
+      results.push(res);
+    } catch (err) {
+      results.push({
+        ok: false,
+        pluginId: plugin.id,
+        status: 'error',
+        error: err.message,
+        code: err.code || 'ERROR',
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    checkedCount: targets.length,
+    updatesCount,
+    results,
+  };
+}
+
+export async function updatePlugin({
+  pluginId,
+  autoInstallDeps = true,
+  globalDir,
+  projectRoot,
+  dataDir,
+  cloneFn = cloneRepository,
+  npmInstallFn = runNpmInstall,
+}) {
+  const scan = await scanAllPlugins({ globalDir, projectRoot, dataDir });
+  const plugin = scan.plugins.find((p) => p.id === pluginId);
+  if (!plugin) {
+    throw new GitError('NOT_FOUND', '未找到目标插件。');
+  }
+  if (!plugin.repoUrl) {
+    throw new GitError('UNMANAGED', '本地/未托管插件无法自动更新。');
+  }
+
+  const baseDir = dirname(plugin.path);
+  if (!isDirectChildOf(baseDir, plugin.path)) {
+    throw new GitError('INVALID_PATH', '插件路径校验失败。');
+  }
+
+  const tempRoot = createTempWorkDir('agypull-update-');
+  const tempNewDir = join(tempRoot, 'next');
+  const backupsDir = getBackupsDir(dataDir);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupDir = join(backupsDir, `${sanitizeDirName(plugin.dirName)}-${stamp}`);
+
+  let backupCreated = false;
+  let movedOldToBackup = false;
+
+  try {
+    // 1. Clone latest revision into temp dir
+    await cloneFn(plugin.repoUrl, tempNewDir, { ref: plugin.branch || '' });
+
+    // 2. Validate new plugin manifest
+    const validation = validatePluginDir(tempNewDir);
+    if (!validation.valid) {
+      throw new GitError('INVALID_PLUGIN', `更新内容不是合法插件，已放弃更新：${validation.reason}`);
+    }
+
+    // 3. Preserve local config files from current plugin directory
+    const restoredConfigs = restoreLocalConfigFiles(plugin.path, tempNewDir);
+
+    // 4. Optional dependency installation inside temp dir BEFORE swapping
+    const pkgInfo = detectPackageDependencies(tempNewDir);
+    if (pkgInfo.hasDependencies && autoInstallDeps) {
+      await npmInstallFn(tempNewDir);
+    }
+
+    // 5. Create full backup of current plugin
+    cpSync(plugin.path, backupDir, { recursive: true, preserveTimestamps: true });
+    backupCreated = true;
+
+    // 6. Attempt atomic swap; if locked, stage for restart
+    const oldParkedDir = join(tempRoot, 'old-parked');
+    try {
+      moveDir(plugin.path, oldParkedDir);
+      movedOldToBackup = true;
+      moveDir(tempNewDir, plugin.path);
+      removeDirSafe(oldParkedDir);
+    } catch (swapErr) {
+      if (movedOldToBackup && !existsSync(plugin.path) && existsSync(oldParkedDir)) {
+        // Restore immediately
+        try {
+          moveDir(oldParkedDir, plugin.path);
+        } catch {
+          cpSync(backupDir, plugin.path, { recursive: true, preserveTimestamps: true });
+        }
+      }
+
+      if (isLockError(swapErr)) {
+        const stagingDir = join(
+          getStagingDir(dataDir),
+          `${plugin.scope}-${sanitizeDirName(plugin.dirName)}`
+        );
+        removeDirSafe(stagingDir);
+        moveDir(tempNewDir, stagingDir);
+        const stagedGit = await getLocalGitInfo(stagingDir);
+        const state = readState(dataDir);
+        state.pendingUpdates[plugin.id] = {
+          stagedPath: stagingDir,
+          targetPath: plugin.path,
+          commitSha: stagedGit.commitSha || '',
+          stagedAt: new Date().toISOString(),
+        };
+        writeState(state, dataDir);
+
+        return {
+          ok: true,
+          pendingRestart: true,
+          pluginId: plugin.id,
+          shortSha: stagedGit.shortSha || '',
+          restoredConfigs,
+          message: '目标插件文件正在被占用，新版本已暂存，请重启 Antigravity 后生效。',
+        };
+      }
+
+      throw new GitError('UPDATE_ROLLBACK', `更新失败并已自动回滚到原版本：${swapErr.message}`);
+    }
+
+    const newGitInfo = await getLocalGitInfo(plugin.path);
+    const now = new Date().toISOString();
+    const state = readState(dataDir);
+    const existing = state.plugins[plugin.id] || {};
+    state.plugins[plugin.id] = {
+      ...existing,
+      managedByAgyPull: true,
+      repoSlug: plugin.repoSlug,
+      repoUrl: plugin.repoUrl,
+      repoWebUrl: plugin.repoWebUrl,
+      ref: plugin.branch || newGitInfo.branch || '',
+      previousCommitSha: plugin.commitSha || '',
+      commitSha: newGitInfo.commitSha || '',
+      latestCommitSha: newGitInfo.commitSha || '',
+      updatedAt: now,
+      lastCheckedAt: now,
+    };
+    delete state.pendingUpdates[plugin.id];
+    writeState(state, dataDir);
+
+    return {
+      ok: true,
+      pendingRestart: false,
+      pluginId: plugin.id,
+      previousShortSha: plugin.shortSha,
+      shortSha: newGitInfo.shortSha || '',
+      restoredConfigs,
+      backupDir,
+      message: `已更新至 ${newGitInfo.shortSha || '最新版本'}${
+        restoredConfigs.length ? `（已保留 ${restoredConfigs.length} 个本地配置）` : ''
+      }`,
+    };
+  } catch (err) {
+    // If backup was created and target seems broken/missing, rollback
+    if (backupCreated && !existsSync(plugin.path) && existsSync(backupDir)) {
+      try {
+        cpSync(backupDir, plugin.path, { recursive: true, preserveTimestamps: true });
+      } catch {
+        // leave backupDir intact for manual recovery
+      }
+    }
+    throw err;
+  } finally {
+    removeDirSafe(tempRoot);
+  }
+}
+
+export async function uninstallPlugin({
+  pluginId,
+  confirmUnmanaged = false,
+  globalDir,
+  projectRoot,
+  dataDir,
+}) {
+  const scan = await scanAllPlugins({ globalDir, projectRoot, dataDir });
+  const plugin = scan.plugins.find((p) => p.id === pluginId);
+  if (!plugin) {
+    throw new GitError('NOT_FOUND', '未找到目标插件。');
+  }
+  if (plugin.isSelf) {
+    throw new GitError('SELF_PROTECTED', '无法卸载 AgyPull 自身，请通过 Antigravity 插件设置页卸载。');
+  }
+  if (plugin.sourceType === 'unmanaged' && !confirmUnmanaged) {
+    throw new GitError('CONFIRM_REQUIRED', '该插件为本地/未托管目录，需要二次明确确认后才能卸载。');
+  }
+
+  const allowedRoot =
+    plugin.scope === 'global'
+      ? getGlobalPluginsDir(globalDir)
+      : dirname(plugin.path);
+
+  if (!isDirectChildOf(allowedRoot, plugin.path)) {
+    throw new GitError('INVALID_PATH', '目标路径不在允许的插件目录内，已拒绝删除。');
+  }
+
+  // Verify the resolved parent matches a known global or project plugin directory.
+  const validParents = new Set([
+    resolve(getGlobalPluginsDir(globalDir)).toLowerCase(),
+    ...scan.projectDirs.map((d) => resolve(d).toLowerCase()),
+  ]);
+  if (!validParents.has(resolve(dirname(plugin.path)).toLowerCase())) {
+    throw new GitError('INVALID_PATH', '目标父目录不受信任，已拒绝删除。');
+  }
+
+  removeDirSafe(plugin.path);
+
+  const state = readState(dataDir);
+  delete state.plugins[plugin.id];
+  delete state.pendingUpdates[plugin.id];
+  writeState(state, dataDir);
+
+  return {
+    ok: true,
+    pluginId: plugin.id,
+    dirName: plugin.dirName,
+    message: `已卸载 ${plugin.displayName}`,
+  };
+}
+
+export function setProjectRoot({ projectRoot, dataDir }) {
+  const trimmed = String(projectRoot || '').trim();
+  if (trimmed) {
+    const abs = resolve(trimmed);
+    if (!existsSync(abs) || !statSync(abs).isDirectory()) {
+      throw new GitError('NO_PROJECT_ROOT', `目录不存在或不是文件夹：${trimmed}`);
+    }
+    const state = readState(dataDir);
+    state.projectRoot = abs;
+    writeState(state, dataDir);
+    return { ok: true, projectRoot: abs };
+  }
+  const state = readState(dataDir);
+  state.projectRoot = '';
+  writeState(state, dataDir);
+  return { ok: true, projectRoot: '' };
+}
+
+export function openDirectoryInOS(targetPath) {
+  const abs = resolve(String(targetPath || ''));
+  if (!existsSync(abs)) {
+    throw new GitError('NOT_FOUND', '目录不存在。');
+  }
+
+  let cmd = 'xdg-open';
+  let args = [abs];
+  if (process.platform === 'win32') {
+    cmd = 'explorer.exe';
+    args = [abs];
+  } else if (process.platform === 'darwin') {
+    cmd = 'open';
+    args = [abs];
+  }
+
+  const child = spawn(cmd, args, {
+    detached: true,
+    stdio: 'ignore',
+    shell: false,
+    windowsHide: true,
+  });
+  child.unref();
+  return { ok: true, path: abs };
+}

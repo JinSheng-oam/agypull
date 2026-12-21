@@ -1,0 +1,158 @@
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+
+export const GLOBAL_PLUGINS_DIR = join(homedir(), '.gemini', 'config', 'plugins');
+
+export const PROJECT_PLUGIN_SUBDIRS = [
+  join('.agents', 'plugins'),
+  join('.agent', 'plugins'),
+  join('_agents', 'plugins'),
+  join('_agent', 'plugins'),
+];
+
+const SAFE_DIR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+export function getGeminiBaseDir() {
+  const fromEnv = String(process.env.ANTIGRAVITY_GEMINI_DIR || '').trim();
+  return fromEnv ? resolve(fromEnv) : join(homedir(), '.gemini');
+}
+
+export function getGlobalPluginsDir(overrideDir) {
+  if (overrideDir) return resolve(overrideDir);
+  const fromEnv = String(process.env.AGYPULL_GLOBAL_PLUGINS_DIR || '').trim();
+  return fromEnv ? resolve(fromEnv) : join(getGeminiBaseDir(), 'config', 'plugins');
+}
+
+export function getProjectPluginsDir(projectRoot) {
+  if (!projectRoot || typeof projectRoot !== 'string') return '';
+  const root = resolve(projectRoot.trim());
+  return join(root, '.agents', 'plugins');
+}
+
+export function getProjectPluginScanDirs(projectRoot) {
+  if (!projectRoot || typeof projectRoot !== 'string') return [];
+  const root = resolve(projectRoot.trim());
+  if (!existsSync(root)) return [];
+  const seen = new Set();
+  const dirs = [];
+  for (const sub of PROJECT_PLUGIN_SUBDIRS) {
+    const candidate = join(root, sub);
+    if (!seen.has(candidate) && existsSync(candidate)) {
+      seen.add(candidate);
+      dirs.push(candidate);
+    }
+  }
+  return dirs;
+}
+
+export function getDataDir(overrideDir) {
+  if (overrideDir) return resolve(overrideDir);
+  const explicit = String(process.env.AGYPULL_DATA_DIR || '').trim();
+  if (explicit) return resolve(explicit);
+  const hostData = String(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
+  if (hostData) return resolve(hostData);
+  return join(getGeminiBaseDir(), 'antigravity', 'plugin_data', 'agypull');
+}
+
+export function ensureDir(dirPath) {
+  mkdirSync(dirPath, { recursive: true });
+  return dirPath;
+}
+
+export function isValidDirName(name) {
+  if (typeof name !== 'string') return false;
+  if (!SAFE_DIR_NAME_RE.test(name)) return false;
+  if (name === '.' || name === '..' || name.includes('..')) return false;
+  if (/[\\/:*?"<>|]/.test(name)) return false;
+  return true;
+}
+
+export function sanitizeDirName(raw, fallback = 'plugin') {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .replace(/-+$/, '')
+    .slice(0, 80);
+  return isValidDirName(cleaned) ? cleaned : fallback;
+}
+
+/**
+ * Ensures `targetPath` is strictly a descendant inside `baseDir` (never equal to `baseDir`,
+ * never escaping via `..` or symlinks).
+ */
+export function isPathStrictlyInside(baseDir, targetPath) {
+  if (!baseDir || !targetPath) return false;
+  const resolvedBase = resolve(baseDir);
+  const resolvedTarget = resolve(targetPath);
+
+  if (resolvedTarget === resolvedBase) return false;
+
+  const rel = relative(resolvedBase, resolvedTarget);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false;
+
+  // If both exist on disk, verify real paths to defend against symlink escape.
+  if (existsSync(resolvedBase) && existsSync(resolvedTarget)) {
+    try {
+      const realBase = realpathSync(resolvedBase);
+      const realTarget = realpathSync(resolvedTarget);
+      if (realTarget === realBase) return false;
+      const realRel = relative(realBase, realTarget);
+      if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return false;
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function isDirectChildOf(baseDir, targetPath) {
+  if (!isPathStrictlyInside(baseDir, targetPath)) return false;
+  const rel = relative(resolve(baseDir), resolve(targetPath));
+  return !rel.includes(sep) && !rel.includes('/') && !rel.includes('\\');
+}
+
+export function getStateFilePath(dataDir) {
+  return join(ensureDir(getDataDir(dataDir)), 'state.json');
+}
+
+export function readState(dataDir) {
+  const filePath = getStateFilePath(dataDir);
+  if (!existsSync(filePath)) {
+    return { projectRoot: '', plugins: {}, pendingUpdates: {} };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return {
+      projectRoot: typeof parsed.projectRoot === 'string' ? parsed.projectRoot : '',
+      plugins: parsed.plugins && typeof parsed.plugins === 'object' ? parsed.plugins : {},
+      pendingUpdates:
+        parsed.pendingUpdates && typeof parsed.pendingUpdates === 'object'
+          ? parsed.pendingUpdates
+          : {},
+    };
+  } catch {
+    return { projectRoot: '', plugins: {}, pendingUpdates: {} };
+  }
+}
+
+export function writeState(state, dataDir) {
+  const filePath = getStateFilePath(dataDir);
+  writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8');
+  return state;
+}
+
+export function makePluginKey(scope, pluginDirPath) {
+  return `${scope}:${resolve(pluginDirPath).toLowerCase()}`;
+}
+
+export function getBackupsDir(dataDir) {
+  return ensureDir(join(getDataDir(dataDir), 'backups'));
+}
+
+export function getStagingDir(dataDir) {
+  return ensureDir(join(getDataDir(dataDir), 'staging'));
+}

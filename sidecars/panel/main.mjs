@@ -1,0 +1,280 @@
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkGitAvailable, getActiveProxySummary } from './lib/github.mjs';
+import {
+  checkAllUpdates,
+  checkPluginUpdate,
+  installFromGitHub,
+  openDirectoryInOS,
+  setProjectRoot,
+  uninstallPlugin,
+  updatePlugin,
+} from './lib/manager.mjs';
+import { scanAllPlugins } from './lib/scanner.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = join(HERE, 'web');
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+function readWebAsset(filename) {
+  return readFileSync(join(WEB_DIR, filename), 'utf8');
+}
+
+function isLoopbackHost(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return true;
+  return (
+    raw === 'localhost' ||
+    raw.startsWith('localhost:') ||
+    raw === '127.0.0.1' ||
+    raw.startsWith('127.0.0.1:') ||
+    raw === '[::1]' ||
+    raw.startsWith('[::1]:')
+  );
+}
+
+function isAllowedRequest(req) {
+  if (!req?.headers) return true;
+  if (!isLoopbackHost(req.headers.host)) return false;
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '::1') {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function jsonPayload(data, status = 200) {
+  return {
+    status,
+    contentType: 'application/json; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+    body: JSON.stringify(data),
+  };
+}
+
+function handleError(err) {
+  const status =
+    err?.code === 'INVALID_URL' ||
+    err?.code === 'INVALID_REF' ||
+    err?.code === 'INVALID_PATH' ||
+    err?.code === 'INVALID_PLUGIN' ||
+    err?.code === 'NO_PROJECT_ROOT' ||
+    err?.code === 'CONFIRM_REQUIRED'
+      ? 400
+      : err?.code === 'NOT_FOUND'
+        ? 404
+        : err?.code === 'ALREADY_EXISTS' || err?.code === 'SELF_PROTECTED'
+          ? 409
+          : 500;
+  return jsonPayload(
+    {
+      ok: false,
+      code: err?.code || 'ERROR',
+      error: err?.message || '操作失败。',
+      detail: err?.detail ? String(err.detail).slice(0, 600) : '',
+    },
+    status
+  );
+}
+
+async function dispatchApi(pathname, method, body, req) {
+  if (!isAllowedRequest(req)) {
+    return jsonPayload({ ok: false, error: '拒绝非本地来源请求。' }, 403);
+  }
+
+  try {
+    if (pathname === '/api/state' && method === 'GET') {
+      const [git, scan] = await Promise.all([checkGitAvailable(), scanAllPlugins()]);
+      return jsonPayload({
+        ok: true,
+        git,
+        proxy: getActiveProxySummary(),
+        ...scan,
+      });
+    }
+
+    if (pathname === '/api/project-root' && method === 'POST') {
+      const res = setProjectRoot({ projectRoot: body?.projectRoot || '' });
+      const scan = await scanAllPlugins({ projectRoot: res.projectRoot });
+      return jsonPayload({ ok: true, ...scan });
+    }
+
+    if (pathname === '/api/install' && method === 'POST') {
+      const res = await installFromGitHub({
+        repoUrl: body?.repoUrl,
+        ref: body?.ref || '',
+        scope: body?.scope === 'project' ? 'project' : 'global',
+        autoInstallDeps: Boolean(body?.autoInstallDeps),
+      });
+      return jsonPayload(res);
+    }
+
+    if (pathname === '/api/check-update' && method === 'POST') {
+      const res = await checkPluginUpdate({ pluginId: body?.pluginId });
+      return jsonPayload(res);
+    }
+
+    if (pathname === '/api/check-all-updates' && method === 'POST') {
+      const res = await checkAllUpdates();
+      return jsonPayload(res);
+    }
+
+    if (pathname === '/api/update' && method === 'POST') {
+      const res = await updatePlugin({
+        pluginId: body?.pluginId,
+        autoInstallDeps: body?.autoInstallDeps !== false,
+      });
+      return jsonPayload(res);
+    }
+
+    if (pathname === '/api/uninstall' && method === 'POST') {
+      const res = await uninstallPlugin({
+        pluginId: body?.pluginId,
+        confirmUnmanaged: Boolean(body?.confirmUnmanaged),
+      });
+      return jsonPayload(res);
+    }
+
+    if (pathname === '/api/open-dir' && method === 'POST') {
+      const scan = await scanAllPlugins();
+      const target = scan.plugins.find((p) => p.id === body?.pluginId);
+      if (!target) {
+        return jsonPayload({ ok: false, error: '未找到目标插件。' }, 404);
+      }
+      const res = openDirectoryInOS(target.path);
+      return jsonPayload(res);
+    }
+
+    return jsonPayload({ ok: false, error: '未知接口。' }, 404);
+  } catch (err) {
+    return handleError(err);
+  }
+}
+
+const ROUTES = [
+  { path: '/api/state', method: 'GET' },
+  { path: '/api/project-root', method: 'POST' },
+  { path: '/api/install', method: 'POST' },
+  { path: '/api/check-update', method: 'POST' },
+  { path: '/api/check-all-updates', method: 'POST' },
+  { path: '/api/update', method: 'POST' },
+  { path: '/api/uninstall', method: 'POST' },
+  { path: '/api/open-dir', method: 'POST' },
+];
+
+async function startWithSidecarSdk() {
+  const { Response, SidecarApp } = await import('sidecar_sdk');
+  const app = new SidecarApp();
+
+  app.page('/', () => new Response(readWebAsset('index.html'), {
+    contentType: 'text/html; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+  }));
+
+  app.page('/styles.css', () => new Response(readWebAsset('styles.css'), {
+    contentType: 'text/css; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+  }));
+
+  app.page('/app.js', () => new Response(readWebAsset('app.js'), {
+    contentType: 'application/javascript; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+  }));
+
+  for (const route of ROUTES) {
+    app.api(
+      route.path,
+      async (data, req) => {
+        const out = await dispatchApi(route.path, route.method, data, req);
+        return new Response(out.body, {
+          status: out.status,
+          contentType: out.contentType,
+          headers: out.headers,
+        });
+      },
+      route.method
+    );
+  }
+
+  app.run();
+}
+
+function startStandalone() {
+  const port = Number(process.env.PORT || 18421);
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    const pathname = url.pathname;
+
+    if (pathname === '/' || pathname === '/index.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE_HEADERS });
+      res.end(readWebAsset('index.html').replace('<script src="/preload.js"></script>', ''));
+      return;
+    }
+    if (pathname === '/styles.css') {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', ...NO_STORE_HEADERS });
+      res.end(readWebAsset('styles.css'));
+      return;
+    }
+    if (pathname === '/app.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', ...NO_STORE_HEADERS });
+      res.end(readWebAsset('app.js'));
+      return;
+    }
+
+    if (pathname.startsWith('/api/')) {
+      let body = {};
+      if (req.method === 'POST') {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const raw = Buffer.concat(chunks).toString('utf8');
+        if (raw) {
+          try {
+            body = JSON.parse(raw);
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '无效的 JSON 请求体。' }));
+            return;
+          }
+        }
+      }
+      const out = await dispatchApi(pathname, req.method || 'GET', body, req);
+      res.writeHead(out.status, { 'Content-Type': out.contentType, ...out.headers });
+      res.end(out.body);
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+  });
+
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`AgyPull standalone UI running at http://127.0.0.1:${port}`);
+  });
+}
+
+if (process.argv.includes('--standalone')) {
+  startStandalone();
+} else {
+  startWithSidecarSdk().catch((err) => {
+    if (err?.code === 'ERR_MODULE_NOT_FOUND' && String(err.message).includes('sidecar_sdk')) {
+      console.error('[agypull] 未检测到 sidecar_sdk，自动切换为本地调试模式 (--standalone)');
+      startStandalone();
+    } else {
+      console.error('[agypull] 启动失败:', err);
+      process.exit(1);
+    }
+  });
+}

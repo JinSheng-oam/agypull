@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgyPull</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="top-bar">
+      <form id="install-form" class="install-row" autocomplete="off">
+        <input
+          id="repo-input"
+          class="input repo-input"
+          type="text"
+          placeholder="owner/repo 或 GitHub URL"
+          aria-label="GitHub 仓库地址"
+          spellcheck="false"
+        />
+        <button id="install-btn" class="btn btn-primary" type="submit">安装</button>
+        <button
+          id="options-toggle"
+          class="btn btn-icon"
+          type="button"
+          title="安装选项"
+          aria-expanded="false"
+          aria-controls="install-options"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M2 4h12M2 8h12M2 12h12"/>
+            <circle cx="5" cy="4" r="1.4" fill="var(--surface-bg)"/>
+            <circle cx="11" cy="8" r="1.4" fill="var(--surface-bg)"/>
+            <circle cx="6.5" cy="12" r="1.4" fill="var(--surface-bg)"/>
+          </svg>
+        </button>
+        <button
+          id="check-all-btn"
+          class="btn btn-icon"
+          type="button"
+          title="刷新并检查全部更新"
+          aria-label="刷新并检查全部更新"
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/>
+            <path d="M13.5 2.5v3h-3"/>
+          </svg>
+        </button>
+      </form>
+
+      <div id="install-options" class="options-drawer" hidden>
+        <div class="options-grid">
+          <div class="field">
+            <label for="scope-select">安装位置</label>
+            <select id="scope-select" class="input select">
+              <option value="global">全局</option>
+              <option value="project">当前项目</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ref-input">分支 / Tag</label>
+            <input id="ref-input" class="input" type="text" placeholder="默认主分支" spellcheck="false" />
+          </div>
+        </div>
+        <div id="project-root-row" class="field" hidden>
+          <label for="project-root-input">项目根目录</label>
+          <div class="inline-row">
+            <input
+              id="project-root-input"
+              class="input"
+              type="text"
+              placeholder="例如 D:\projects\my-app"
+              spellcheck="false"
+            />
+            <button id="save-project-btn" class="btn btn-secondary" type="button">应用</button>
+          </div>
+        </div>
+        <label class="checkbox-row">
+          <input id="auto-deps-checkbox" type="checkbox" />
+          <span>检测到 package.json 时自动安装依赖</span>
+        </label>
+      </div>
+
+      <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+    </header>
+
+    <main class="content">
+      <div class="list-header">
+        <span id="summary-text" class="summary-text">正在扫描插件...</span>
+        <span id="git-badge" class="meta-pill" hidden></span>
+      </div>
+      <div id="plugin-list" class="plugin-list"></div>
+    </main>
+
+    <div id="confirm-modal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+        <h2 id="confirm-title" class="modal-title">确认卸载</h2>
+        <p id="confirm-message" class="modal-message"></p>
+        <label id="unmanaged-confirm-row" class="checkbox-row modal-check" hidden>
+          <input id="unmanaged-confirm-check" type="checkbox" />
+          <span>我已确认删除该本地/未托管目录</span>
+        </label>
+        <div class="modal-actions">
+          <button id="confirm-cancel-btn" class="btn btn-secondary" type="button">取消</button>
+          <button id="confirm-ok-btn" class="btn btn-danger" type="button">卸载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

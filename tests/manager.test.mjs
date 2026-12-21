@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { runGit } from '../sidecars/panel/lib/github.mjs';
+import {
+  checkPluginUpdate,
+  installFromGitHub,
+  uninstallPlugin,
+  updatePlugin,
+} from '../sidecars/panel/lib/manager.mjs';
+import { isPathStrictlyInside, makePluginKey } from '../sidecars/panel/lib/paths.mjs';
+import { scanAllPlugins } from '../sidecars/panel/lib/scanner.mjs';
+
+async function initGitRepo(dir, files) {
+  mkdirSync(dir, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(dir, name), content);
+  }
+  await runGit(['init'], { cwd: dir });
+  await runGit(['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await runGit(['config', 'user.name', 'Test'], { cwd: dir });
+  await runGit(['add', '.'], { cwd: dir });
+  await runGit(['commit', '-m', 'init'], { cwd: dir });
+  const { stdout } = await runGit(['rev-parse', 'HEAD'], { cwd: dir });
+  return stdout;
+}
+
+test('isPathStrictlyInside blocks traversal and root equality', () => {
+  const base = tmpdir();
+  assert.equal(isPathStrictlyInside(base, base), false);
+  assert.equal(isPathStrictlyInside(base, join(base, '..', 'escape')), false);
+  assert.equal(isPathStrictlyInside(base, join(base, 'child')), true);
+});
+
+test('install, check update, update preserving local configs, rollback on bad plugin, and uninstall', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'agypull-mgr-'));
+  const globalDir = join(temp, 'global');
+  const dataDir = join(temp, 'data');
+  const sourceV1 = join(temp, 'src-v1');
+  const sourceV2 = join(temp, 'src-v2');
+  const sourceBad = join(temp, 'src-bad');
+
+  try {
+    mkdirSync(globalDir, { recursive: true });
+    const shaV1 = await initGitRepo(sourceV1, {
+      'plugin.json': JSON.stringify({ name: 'sample-plugin', version: '1.0.0' }),
+    });
+    const shaV2 = await initGitRepo(sourceV2, {
+      'plugin.json': JSON.stringify({ name: 'sample-plugin', version: '2.0.0' }),
+    });
+    await initGitRepo(sourceBad, {
+      'README.md': 'not a plugin',
+    });
+
+    // Install v1 using injected local cloneFn
+    const installed = await installFromGitHub({
+      repoUrl: 'octocat/sample-plugin',
+      scope: 'global',
+      globalDir,
+      dataDir,
+      cloneFn: async (_url, dest) => {
+        await runGit(['clone', '--', sourceV1, dest]);
+      },
+    });
+    assert.equal(installed.ok, true);
+    assert.equal(installed.dirName, 'sample-plugin');
+
+    // Add local config file that must survive updates
+    writeFileSync(join(installed.path, '.env'), 'API_TOKEN=keep-me\n');
+    writeFileSync(join(installed.path, 'config.local.json'), '{"theme":"dark"}');
+
+    const pluginId = makePluginKey('global', installed.path);
+
+    // Check update against mocked remote HEAD = shaV2
+    const checkRes = await checkPluginUpdate({
+      pluginId,
+      globalDir,
+      dataDir,
+      remoteHeadFn: async () => ({ commitSha: shaV2, shortSha: shaV2.slice(0, 7) }),
+    });
+    assert.equal(checkRes.updateAvailable, true);
+    assert.notEqual(shaV1, shaV2);
+
+    // Attempting to update with invalid plugin manifest must fail and keep v1 intact
+    await assert.rejects(() =>
+      updatePlugin({
+        pluginId,
+        globalDir,
+        dataDir,
+        cloneFn: async (_url, dest) => {
+          await runGit(['clone', '--', sourceBad, dest]);
+        },
+      })
+    );
+    const stillV1 = JSON.parse(readFileSync(join(installed.path, 'plugin.json'), 'utf8'));
+    assert.equal(stillV1.version, '1.0.0');
+
+    // Update to v2 and verify local config files are preserved
+    const updated = await updatePlugin({
+      pluginId,
+      globalDir,
+      dataDir,
+      cloneFn: async (_url, dest) => {
+        await runGit(['clone', '--', sourceV2, dest]);
+      },
+    });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.restoredConfigs.length, 2);
+    const nowV2 = JSON.parse(readFileSync(join(installed.path, 'plugin.json'), 'utf8'));
+    assert.equal(nowV2.version, '2.0.0');
+    assert.equal(readFileSync(join(installed.path, '.env'), 'utf8'), 'API_TOKEN=keep-me\n');
+    assert.equal(readFileSync(join(installed.path, 'config.local.json'), 'utf8'), '{"theme":"dark"}');
+
+    // Uninstall
+    const uninst = await uninstallPlugin({ pluginId, globalDir, dataDir });
+    assert.equal(uninst.ok, true);
+    assert.equal(existsSync(installed.path), false);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('uninstall requires explicit confirmation for unmanaged plugins', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'agypull-unmanaged-'));
+  const globalDir = join(temp, 'global');
+  const dataDir = join(temp, 'data');
+  const localDir = join(globalDir, 'manual-local');
+
+  try {
+    mkdirSync(localDir, { recursive: true });
+    writeFileSync(join(localDir, 'plugin.json'), JSON.stringify({ name: 'manual-local' }));
+    const scan = await scanAllPlugins({ globalDir, dataDir });
+    const pluginId = scan.plugins[0].id;
+
+    await assert.rejects(
+      () => uninstallPlugin({ pluginId, globalDir, dataDir, confirmUnmanaged: false }),
+      (err) => err.code === 'CONFIRM_REQUIRED'
+    );
+    assert.equal(existsSync(localDir), true);
+
+    const ok = await uninstallPlugin({ pluginId, globalDir, dataDir, confirmUnmanaged: true });
+    assert.equal(ok.ok, true);
+    assert.equal(existsSync(localDir), false);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});

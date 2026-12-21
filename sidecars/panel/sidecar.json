@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "AgyPull",
+  "description": "Install, manage, and update Antigravity plugins directly from GitHub repositories.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "AgyPull",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "AgyPull"
+      }
+    ]
+  }
+}
