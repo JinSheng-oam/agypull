@@ -88,7 +88,14 @@
     <main class="content">
       <div class="list-header">
         <span id="summary-text" class="summary-text">正在扫描插件...</span>
-        <span id="git-badge" class="meta-pill" hidden></span>
+        <div class="list-header-right">
+          <span id="git-badge" class="meta-pill" hidden></span>
+          <label class="switch-label" title="在 Antigravity 顶栏显示 AgyPull 状态">
+            <span>顶栏</span>
+            <input id="topbar-toggle" type="checkbox" class="switch-input" />
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
       </div>
       <div id="plugin-list" class="plugin-list"></div>
     </main>
@@ -109,6 +116,6 @@
     </div>
   </div>
 
-  <script type="module" src="/app.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

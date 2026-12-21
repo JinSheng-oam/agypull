@@ -12,7 +12,9 @@ import {
   uninstallPlugin,
   updatePlugin,
 } from './lib/manager.mjs';
+import { readState, writeState } from './lib/paths.mjs';
 import { scanAllPlugins } from './lib/scanner.mjs';
+import { startTopbarLoop, stopTopbarLoop, syncTopbarNow } from './lib/topbar.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(HERE, 'web');
@@ -42,8 +44,11 @@ function isLoopbackHost(hostHeader) {
 function isAllowedRequest(req) {
   if (!req?.headers) return true;
   if (!isLoopbackHost(req.headers.host)) return false;
-  const origin = req.headers.origin;
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
   if (origin) {
+    if (/^vscode-webview:\/\/[a-z0-9._-]+$/.test(origin)) return true;
     try {
       const parsed = new URL(origin);
       if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '::1') {
@@ -54,6 +59,25 @@ function isAllowedRequest(req) {
     }
   }
   return true;
+}
+
+async function getPluginSummary() {
+  const scan = await scanAllPlugins();
+  return {
+    total: scan.plugins.length,
+    updates: scan.plugins.filter((p) => p.updateAvailable).length,
+    pendingRestart: scan.plugins.filter((p) => p.pendingRestart).length,
+  };
+}
+
+async function refreshTopbarIfEnabled() {
+  const st = readState();
+  if (!st.showTopbar) return;
+  try {
+    await syncTopbarNow({ enabled: true, summary: await getPluginSummary() });
+  } catch {
+    // non-fatal
+  }
 }
 
 function jsonPayload(data, status = 200) {
@@ -98,17 +122,40 @@ async function dispatchApi(pathname, method, body, req) {
   try {
     if (pathname === '/api/state' && method === 'GET') {
       const [git, scan] = await Promise.all([checkGitAvailable(), scanAllPlugins()]);
+      const st = readState();
       return jsonPayload({
         ok: true,
         git,
         proxy: getActiveProxySummary(),
+        showTopbar: Boolean(st.showTopbar),
         ...scan,
       });
+    }
+
+    if (pathname === '/api/topbar' && method === 'POST') {
+      const enabled = Boolean(body?.enabled);
+      const st = readState();
+      st.showTopbar = enabled;
+      writeState(st);
+      if (enabled) {
+        const res = await syncTopbarNow({ enabled: true, summary: await getPluginSummary() });
+        startTopbarLoop(getPluginSummary);
+        return jsonPayload({
+          ok: true,
+          showTopbar: true,
+          mounted: Boolean(res.ok),
+          warning: res.ok ? '' : res.error || '',
+        });
+      }
+      stopTopbarLoop();
+      await syncTopbarNow({ enabled: false });
+      return jsonPayload({ ok: true, showTopbar: false, mounted: false });
     }
 
     if (pathname === '/api/project-root' && method === 'POST') {
       const res = setProjectRoot({ projectRoot: body?.projectRoot || '' });
       const scan = await scanAllPlugins({ projectRoot: res.projectRoot });
+      await refreshTopbarIfEnabled();
       return jsonPayload({ ok: true, ...scan });
     }
 
@@ -119,16 +166,19 @@ async function dispatchApi(pathname, method, body, req) {
         scope: body?.scope === 'project' ? 'project' : 'global',
         autoInstallDeps: Boolean(body?.autoInstallDeps),
       });
+      await refreshTopbarIfEnabled();
       return jsonPayload(res);
     }
 
     if (pathname === '/api/check-update' && method === 'POST') {
       const res = await checkPluginUpdate({ pluginId: body?.pluginId });
+      await refreshTopbarIfEnabled();
       return jsonPayload(res);
     }
 
     if (pathname === '/api/check-all-updates' && method === 'POST') {
       const res = await checkAllUpdates();
+      await refreshTopbarIfEnabled();
       return jsonPayload(res);
     }
 
@@ -137,6 +187,7 @@ async function dispatchApi(pathname, method, body, req) {
         pluginId: body?.pluginId,
         autoInstallDeps: body?.autoInstallDeps !== false,
       });
+      await refreshTopbarIfEnabled();
       return jsonPayload(res);
     }
 
@@ -145,6 +196,7 @@ async function dispatchApi(pathname, method, body, req) {
         pluginId: body?.pluginId,
         confirmUnmanaged: Boolean(body?.confirmUnmanaged),
       });
+      await refreshTopbarIfEnabled();
       return jsonPayload(res);
     }
 
@@ -166,6 +218,7 @@ async function dispatchApi(pathname, method, body, req) {
 
 const ROUTES = [
   { path: '/api/state', method: 'GET' },
+  { path: '/api/topbar', method: 'POST' },
   { path: '/api/project-root', method: 'POST' },
   { path: '/api/install', method: 'POST' },
   { path: '/api/check-update', method: 'POST' },
@@ -210,6 +263,9 @@ async function startWithSidecarSdk() {
   }
 
   app.run();
+  if (readState().showTopbar) {
+    startTopbarLoop(getPluginSummary);
+  }
 }
 
 function startStandalone() {

@@ -26,6 +26,7 @@ const el = {
   banner: document.getElementById('status-banner'),
   summaryText: document.getElementById('summary-text'),
   gitBadge: document.getElementById('git-badge'),
+  topbarToggle: document.getElementById('topbar-toggle'),
   pluginList: document.getElementById('plugin-list'),
   confirmModal: document.getElementById('confirm-modal'),
   confirmTitle: document.getElementById('confirm-title'),
@@ -62,19 +63,44 @@ function showBanner(message, type = 'info', autoHideMs = 0) {
   }
 }
 
-async function api(path, method = 'GET', body) {
-  const res = await fetch(path, {
-    method,
-    headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
-    body: method === 'POST' ? JSON.stringify(body || {}) : undefined,
-  });
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  if (!res.ok || data.ok === false) {
-    const err = new Error(data.error || `请求失败 (${res.status})`);
-    err.code = data.code;
-    throw err;
+async function sidecarFetch(path, init) {
+  if (typeof window !== 'undefined' && typeof window.sidecar?.fetch === 'function') {
+    return window.sidecar.fetch(path, init);
   }
-  return data;
+  return window.fetch(path, init);
+}
+
+async function api(path, method = 'GET', body) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 65_000) : null;
+  try {
+    const res = await sidecarFetch(path, {
+      method,
+      headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+      body: method === 'POST' ? JSON.stringify(body || {}) : undefined,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    const text = typeof res.text === 'function' ? await res.text() : '';
+    let data;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { ok: false, error: `HTTP ${res.status}` };
+    }
+    if (!res.ok || data.ok === false) {
+      const err = new Error(data.error || `请求失败 (${res.status})`);
+      err.code = data.code;
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('请求超时，请稍后重试。');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function setBusy(busy) {
@@ -201,6 +227,9 @@ async function loadState() {
     state.projectRoot = data.projectRoot || '';
     state.git = data.git || { available: true };
     state.proxy = data.proxy || {};
+    if (el.topbarToggle) {
+      el.topbarToggle.checked = Boolean(data.showTopbar);
+    }
     if (el.projectRootInput && !el.projectRootInput.value) {
       el.projectRootInput.value = state.projectRoot;
     }
@@ -210,7 +239,7 @@ async function loadState() {
     }
   } catch (err) {
     el.summaryText.textContent = '加载失败';
-    showBanner(err.message, 'error');
+    showBanner(err.message || '扫描插件失败。', 'error');
   }
 }
 
@@ -355,8 +384,36 @@ async function confirmUninstall() {
 }
 
 // Event wiring
+window.addEventListener('error', (event) => {
+  showBanner(`界面异常：${event.message || '未知错误'}`, 'error');
+});
+window.addEventListener('unhandledrejection', (event) => {
+  const msg = event.reason?.message || String(event.reason || '未知错误');
+  showBanner(`请求异常：${msg}`, 'error');
+});
+
 el.form.addEventListener('submit', handleInstall);
 el.checkAllBtn.addEventListener('click', handleCheckAll);
+
+if (el.topbarToggle) {
+  el.topbarToggle.addEventListener('change', async () => {
+    const enabled = el.topbarToggle.checked;
+    el.topbarToggle.disabled = true;
+    try {
+      const res = await api('/api/topbar', 'POST', { enabled });
+      if (enabled && res.warning) {
+        showBanner(res.warning, 'warning');
+      } else {
+        showBanner(enabled ? '已在顶栏显示 AgyPull。' : '已关闭顶栏显示。', 'success', 2500);
+      }
+    } catch (err) {
+      el.topbarToggle.checked = !enabled;
+      showBanner(err.message, 'error');
+    } finally {
+      el.topbarToggle.disabled = false;
+    }
+  });
+}
 
 el.optionsToggle.addEventListener('click', () => {
   const next = el.optionsDrawer.hidden;

@@ -122,12 +122,13 @@ export function getStateFilePath(dataDir) {
 export function readState(dataDir) {
   const filePath = getStateFilePath(dataDir);
   if (!existsSync(filePath)) {
-    return { projectRoot: '', plugins: {}, pendingUpdates: {} };
+    return { projectRoot: '', showTopbar: false, plugins: {}, pendingUpdates: {} };
   }
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
     return {
       projectRoot: typeof parsed.projectRoot === 'string' ? parsed.projectRoot : '',
+      showTopbar: Boolean(parsed.showTopbar),
       plugins: parsed.plugins && typeof parsed.plugins === 'object' ? parsed.plugins : {},
       pendingUpdates:
         parsed.pendingUpdates && typeof parsed.pendingUpdates === 'object'
@@ -135,7 +136,7 @@ export function readState(dataDir) {
           : {},
     };
   } catch {
-    return { projectRoot: '', plugins: {}, pendingUpdates: {} };
+    return { projectRoot: '', showTopbar: false, plugins: {}, pendingUpdates: {} };
   }
 }
 
