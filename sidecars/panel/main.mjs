@@ -228,11 +228,24 @@ const ROUTES = [
   { path: '/api/open-dir', method: 'POST' },
 ];
 
+function renderIndexHtml({ standalone = false } = {}) {
+  const html = readWebAsset('index.html');
+  const css = readWebAsset('styles.css');
+  const js = readWebAsset('app.js').replace(/<\/script>/gi, '<\\/script>');
+  let out = html
+    .replace('<link rel="stylesheet" href="/styles.css">', `<style>\n${css}\n</style>`)
+    .replace('<script src="/app.js"></script>', `<script>\n${js}\n</script>`);
+  if (standalone) {
+    out = out.replace('<script src="/preload.js"></script>', '');
+  }
+  return out;
+}
+
 async function startWithSidecarSdk() {
   const { Response, SidecarApp } = await import('sidecar_sdk');
   const app = new SidecarApp();
 
-  app.page('/', () => new Response(readWebAsset('index.html'), {
+  app.page('/', () => new Response(renderIndexHtml(), {
     contentType: 'text/html; charset=utf-8',
     headers: NO_STORE_HEADERS,
   }));
@@ -276,7 +289,7 @@ function startStandalone() {
 
     if (pathname === '/' || pathname === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE_HEADERS });
-      res.end(readWebAsset('index.html').replace('<script src="/preload.js"></script>', ''));
+      res.end(renderIndexHtml({ standalone: true }));
       return;
     }
     if (pathname === '/styles.css') {
