@@ -114,6 +114,36 @@
         </div>
       </div>
     </div>
+
+    <div id="convert-modal" class="modal-backdrop" hidden>
+      <form id="convert-form" class="modal" role="dialog" aria-modal="true" aria-labelledby="convert-title" autocomplete="off">
+        <h2 id="convert-title" class="modal-title">转为 GitHub 仓库版</h2>
+        <p id="convert-message" class="modal-message"></p>
+        <div class="field">
+          <label for="convert-repo-input">GitHub 仓库地址</label>
+          <input
+            id="convert-repo-input"
+            class="input"
+            type="text"
+            placeholder="owner/repo 或 https://github.com/owner/repo"
+            spellcheck="false"
+            required
+          />
+        </div>
+        <div class="field">
+          <label for="convert-ref-input">分支 / Tag（可选）</label>
+          <input id="convert-ref-input" class="input" type="text" placeholder="默认主分支" spellcheck="false" />
+        </div>
+        <label class="checkbox-row">
+          <input id="convert-deps-checkbox" type="checkbox" />
+          <span>检测到 package.json 时自动安装依赖</span>
+        </label>
+        <div class="modal-actions">
+          <button id="convert-cancel-btn" class="btn btn-secondary" type="button">取消</button>
+          <button id="convert-ok-btn" class="btn btn-primary" type="submit">确认转换</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <script src="/app.js"></script>

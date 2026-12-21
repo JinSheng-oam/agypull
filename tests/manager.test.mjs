@@ -6,6 +6,7 @@ import test from 'node:test';
 import { runGit } from '../sidecars/panel/lib/github.mjs';
 import {
   checkPluginUpdate,
+  convertToGitHubPlugin,
   installFromGitHub,
   uninstallPlugin,
   updatePlugin,
@@ -143,6 +144,76 @@ test('uninstall requires explicit confirmation for unmanaged plugins', async () 
     const ok = await uninstallPlugin({ pluginId, globalDir, dataDir, confirmUnmanaged: true });
     assert.equal(ok.ok, true);
     assert.equal(existsSync(localDir), false);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('convertToGitHubPlugin converts unmanaged local plugin with backup and config preservation', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'agypull-convert-'));
+  const globalDir = join(temp, 'global');
+  const dataDir = join(temp, 'data');
+  const localDir = join(globalDir, 'my-local');
+  const remoteRepo = join(temp, 'remote-repo');
+  const badRepo = join(temp, 'bad-repo');
+
+  try {
+    mkdirSync(localDir, { recursive: true });
+    writeFileSync(join(localDir, 'plugin.json'), JSON.stringify({ name: 'my-local', version: '0.1.0' }));
+    writeFileSync(join(localDir, '.env'), 'LOCAL_SECRET=123\n');
+    writeFileSync(join(localDir, 'config.local.json'), '{"mode":"custom"}');
+
+    const remoteSha = await initGitRepo(remoteRepo, {
+      'plugin.json': JSON.stringify({ name: 'my-local', version: '1.2.0' }),
+    });
+    await initGitRepo(badRepo, {
+      'README.md': 'missing plugin manifest',
+    });
+
+    const initialScan = await scanAllPlugins({ globalDir, dataDir });
+    const pluginId = initialScan.plugins[0].id;
+    assert.equal(initialScan.plugins[0].sourceType, 'unmanaged');
+
+    // Invalid repo must fail and leave original local plugin untouched
+    await assert.rejects(() =>
+      convertToGitHubPlugin({
+        pluginId,
+        repoUrl: 'octocat/my-local',
+        globalDir,
+        dataDir,
+        cloneFn: async (_url, dest) => {
+          await runGit(['clone', '--', badRepo, dest]);
+        },
+      })
+    );
+    assert.equal(
+      JSON.parse(readFileSync(join(localDir, 'plugin.json'), 'utf8')).version,
+      '0.1.0'
+    );
+
+    // Valid repo converts cleanly, backs up old dir, preserves local configs
+    const res = await convertToGitHubPlugin({
+      pluginId,
+      repoUrl: 'octocat/my-local',
+      globalDir,
+      dataDir,
+      cloneFn: async (_url, dest) => {
+        await runGit(['clone', '--', remoteRepo, dest]);
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.repoSlug, 'octocat/my-local');
+    assert.equal(res.shortSha, remoteSha.slice(0, 7));
+    assert.equal(res.restoredConfigs.length, 2);
+    assert.equal(existsSync(res.backupDir), true);
+    assert.equal(readFileSync(join(localDir, '.env'), 'utf8'), 'LOCAL_SECRET=123\n');
+    assert.equal(readFileSync(join(localDir, 'config.local.json'), 'utf8'), '{"mode":"custom"}');
+
+    const afterScan = await scanAllPlugins({ globalDir, dataDir });
+    const converted = afterScan.plugins.find((p) => p.id === pluginId);
+    assert.equal(converted.sourceType, 'managed');
+    assert.equal(converted.repoSlug, 'octocat/my-local');
+    assert.equal(converted.version, '1.2.0');
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

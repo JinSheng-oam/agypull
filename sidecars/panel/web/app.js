@@ -7,6 +7,7 @@ const state = {
   busy: false,
   openMenuId: null,
   pendingUninstall: null,
+  pendingConvert: null,
   bannerTimer: null,
 };
 
@@ -35,6 +36,14 @@ const el = {
   unmanagedConfirmCheck: document.getElementById('unmanaged-confirm-check'),
   confirmCancelBtn: document.getElementById('confirm-cancel-btn'),
   confirmOkBtn: document.getElementById('confirm-ok-btn'),
+  convertModal: document.getElementById('convert-modal'),
+  convertForm: document.getElementById('convert-form'),
+  convertMessage: document.getElementById('convert-message'),
+  convertRepoInput: document.getElementById('convert-repo-input'),
+  convertRefInput: document.getElementById('convert-ref-input'),
+  convertDepsCheckbox: document.getElementById('convert-deps-checkbox'),
+  convertCancelBtn: document.getElementById('convert-cancel-btn'),
+  convertOkBtn: document.getElementById('convert-ok-btn'),
 };
 
 function escapeHtml(text) {
@@ -181,7 +190,7 @@ function renderPlugins() {
                       ${
                         canCheck
                           ? `<button class="dropdown-item" type="button" data-action="check" data-id="${escapeHtml(p.id)}">检查更新</button>`
-                          : ''
+                          : `<button class="dropdown-item" type="button" data-action="convert" data-id="${escapeHtml(p.id)}" ${canUninstall ? '' : 'disabled'}>转为 GitHub 版</button>`
                       }
                       <button class="dropdown-item" type="button" data-action="open-dir" data-id="${escapeHtml(p.id)}">打开目录</button>
                       ${
@@ -341,6 +350,57 @@ async function handleUpdate(pluginId) {
   }
 }
 
+function openConvertModal(pluginId) {
+  const plugin = state.plugins.find((p) => p.id === pluginId);
+  if (!plugin) return;
+  state.pendingConvert = plugin;
+  el.convertMessage.textContent = `将「${plugin.displayName}」替换为 GitHub 仓库版。会自动备份原目录并保留 .env / *.local.* 配置。`;
+  el.convertRepoInput.value = '';
+  el.convertRefInput.value = '';
+  el.convertDepsCheckbox.checked = false;
+  el.convertModal.hidden = false;
+  setTimeout(() => el.convertRepoInput.focus(), 0);
+}
+
+function closeConvertModal() {
+  state.pendingConvert = null;
+  el.convertModal.hidden = true;
+}
+
+async function handleConvertSubmit(event) {
+  event.preventDefault();
+  const plugin = state.pendingConvert;
+  if (!plugin) return;
+  const repoUrl = el.convertRepoInput.value.trim();
+  if (!repoUrl) {
+    el.convertRepoInput.focus();
+    return;
+  }
+
+  closeConvertModal();
+  setBusy(true);
+  showBanner(`正在将「${plugin.displayName}」转为 ${repoUrl}...`, 'info');
+  try {
+    const res = await api('/api/convert', 'POST', {
+      pluginId: plugin.id,
+      repoUrl,
+      ref: el.convertRefInput.value.trim(),
+      autoInstallDeps: el.convertDepsCheckbox.checked,
+    });
+    await loadState();
+    const extra = res.depsWarning ? `（${res.depsWarning}）` : '';
+    showBanner(
+      `${res.message}${extra}`,
+      res.pendingRestart || res.depsWarning ? 'warning' : 'success',
+      res.pendingRestart || res.depsWarning ? 0 : 4500
+    );
+  } catch (err) {
+    showBanner(err.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
 function openUninstallModal(pluginId) {
   const plugin = state.plugins.find((p) => p.id === pluginId);
   if (!plugin) return;
@@ -473,6 +533,8 @@ el.pluginList.addEventListener('click', async (event) => {
     } catch {
       showBanner(`仓库链接：${url}`, 'info', 4000);
     }
+  } else if (action === 'convert') {
+    openConvertModal(id);
   } else if (action === 'uninstall') {
     openUninstallModal(id);
   }
@@ -492,6 +554,11 @@ el.confirmCancelBtn.addEventListener('click', closeUninstallModal);
 el.confirmOkBtn.addEventListener('click', confirmUninstall);
 el.confirmModal.addEventListener('click', (event) => {
   if (event.target === el.confirmModal) closeUninstallModal();
+});
+el.convertForm.addEventListener('submit', handleConvertSubmit);
+el.convertCancelBtn.addEventListener('click', closeConvertModal);
+el.convertModal.addEventListener('click', (event) => {
+  if (event.target === el.convertModal) closeConvertModal();
 });
 
 loadState();

@@ -536,6 +536,173 @@ export async function updatePlugin({
   }
 }
 
+export async function convertToGitHubPlugin({
+  pluginId,
+  repoUrl,
+  ref = '',
+  autoInstallDeps = false,
+  globalDir,
+  projectRoot,
+  dataDir,
+  cloneFn = cloneRepository,
+  npmInstallFn = runNpmInstall,
+}) {
+  const parsed = parseGitHubInput(repoUrl, ref);
+  const scan = await scanAllPlugins({ globalDir, projectRoot, dataDir });
+  const plugin = scan.plugins.find((p) => p.id === pluginId);
+  if (!plugin) {
+    throw new GitError('NOT_FOUND', '未找到目标插件。');
+  }
+  if (plugin.isSelf) {
+    throw new GitError('SELF_PROTECTED', '无法转换 AgyPull 自身。');
+  }
+
+  const baseDir = dirname(plugin.path);
+  if (!isDirectChildOf(baseDir, plugin.path)) {
+    throw new GitError('INVALID_PATH', '插件路径校验失败。');
+  }
+
+  const validParents = new Set([
+    resolve(getGlobalPluginsDir(globalDir)).toLowerCase(),
+    ...scan.projectDirs.map((d) => resolve(d).toLowerCase()),
+  ]);
+  if (!validParents.has(resolve(baseDir).toLowerCase())) {
+    throw new GitError('INVALID_PATH', '目标父目录不受信任，已拒绝操作。');
+  }
+
+  const tempRoot = createTempWorkDir('agypull-convert-');
+  const tempNewDir = join(tempRoot, 'repo');
+  const backupsDir = getBackupsDir(dataDir);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupDir = join(backupsDir, `${sanitizeDirName(plugin.dirName)}-pre-convert-${stamp}`);
+
+  let backupCreated = false;
+  let movedOldToBackup = false;
+
+  try {
+    await cloneFn(parsed.url, tempNewDir, { ref: parsed.ref });
+
+    const validation = validatePluginDir(tempNewDir);
+    if (!validation.valid) {
+      throw new GitError(
+        'INVALID_PLUGIN',
+        `目标仓库不是合法的 Antigravity 插件，原插件未改动：${validation.reason}`
+      );
+    }
+
+    const restoredConfigs = restoreLocalConfigFiles(plugin.path, tempNewDir);
+
+    let depsInstalled = false;
+    let depsWarning = '';
+    const pkgInfo = detectPackageDependencies(tempNewDir);
+    if (pkgInfo.hasDependencies) {
+      if (autoInstallDeps) {
+        await npmInstallFn(tempNewDir);
+        depsInstalled = true;
+      } else {
+        depsWarning = `检测到 package.json 含 ${pkgInfo.dependencyCount} 个依赖，请确认是否需要安装依赖。`;
+      }
+    }
+
+    cpSync(plugin.path, backupDir, { recursive: true, preserveTimestamps: true });
+    backupCreated = true;
+
+    const oldParkedDir = join(tempRoot, 'old-parked');
+    try {
+      moveDir(plugin.path, oldParkedDir);
+      movedOldToBackup = true;
+      moveDir(tempNewDir, plugin.path);
+      removeDirSafe(oldParkedDir);
+    } catch (swapErr) {
+      if (movedOldToBackup && !existsSync(plugin.path) && existsSync(oldParkedDir)) {
+        try {
+          moveDir(oldParkedDir, plugin.path);
+        } catch {
+          cpSync(backupDir, plugin.path, { recursive: true, preserveTimestamps: true });
+        }
+      }
+
+      if (isLockError(swapErr)) {
+        const stagingDir = join(
+          getStagingDir(dataDir),
+          `${plugin.scope}-${sanitizeDirName(plugin.dirName)}`
+        );
+        removeDirSafe(stagingDir);
+        moveDir(tempNewDir, stagingDir);
+        const stagedGit = await getLocalGitInfo(stagingDir);
+        const state = readState(dataDir);
+        state.pendingUpdates[plugin.id] = {
+          stagedPath: stagingDir,
+          targetPath: plugin.path,
+          commitSha: stagedGit.commitSha || '',
+          stagedAt: new Date().toISOString(),
+        };
+        writeState(state, dataDir);
+
+        return {
+          ok: true,
+          pendingRestart: true,
+          pluginId: plugin.id,
+          repoSlug: parsed.slug,
+          shortSha: stagedGit.shortSha || '',
+          restoredConfigs,
+          backupDir,
+          depsInstalled,
+          depsWarning,
+          message: '目标插件文件正在被占用，GitHub 仓库版已暂存，请重启 Antigravity 后生效。',
+        };
+      }
+
+      throw new GitError('CONVERT_ROLLBACK', `转换失败并已回滚到原本地插件：${swapErr.message}`);
+    }
+
+    const gitInfo = await getLocalGitInfo(plugin.path);
+    const now = new Date().toISOString();
+    const state = readState(dataDir);
+    state.plugins[plugin.id] = {
+      managedByAgyPull: true,
+      repoSlug: parsed.slug,
+      repoUrl: parsed.url,
+      repoWebUrl: parsed.webUrl,
+      ref: parsed.ref || gitInfo.branch || '',
+      commitSha: gitInfo.commitSha || '',
+      latestCommitSha: gitInfo.commitSha || '',
+      installedAt: now,
+      convertedAt: now,
+      updatedAt: now,
+      lastCheckedAt: now,
+    };
+    delete state.pendingUpdates[plugin.id];
+    writeState(state, dataDir);
+
+    return {
+      ok: true,
+      pendingRestart: false,
+      pluginId: plugin.id,
+      repoSlug: parsed.slug,
+      shortSha: gitInfo.shortSha || '',
+      restoredConfigs,
+      backupDir,
+      depsInstalled,
+      depsWarning,
+      message: `已转为 ${parsed.slug} (${gitInfo.shortSha || 'HEAD'})${
+        restoredConfigs.length ? `，保留了 ${restoredConfigs.length} 个本地配置` : ''
+      }`,
+    };
+  } catch (err) {
+    if (backupCreated && !existsSync(plugin.path) && existsSync(backupDir)) {
+      try {
+        cpSync(backupDir, plugin.path, { recursive: true, preserveTimestamps: true });
+      } catch {
+        // leave backupDir for manual recovery
+      }
+    }
+    throw err;
+  } finally {
+    removeDirSafe(tempRoot);
+  }
+}
+
 export async function uninstallPlugin({
   pluginId,
   confirmUnmanaged = false,

@@ -6,6 +6,7 @@ import { checkGitAvailable, getActiveProxySummary } from './lib/github.mjs';
 import {
   checkAllUpdates,
   checkPluginUpdate,
+  convertToGitHubPlugin,
   installFromGitHub,
   openDirectoryInOS,
   setProjectRoot,
@@ -192,6 +193,17 @@ async function dispatchApi(pathname, method, body, req) {
       return jsonPayload(res);
     }
 
+    if (pathname === '/api/convert' && method === 'POST') {
+      const res = await convertToGitHubPlugin({
+        pluginId: body?.pluginId,
+        repoUrl: body?.repoUrl,
+        ref: body?.ref || '',
+        autoInstallDeps: Boolean(body?.autoInstallDeps),
+      });
+      await refreshTopbarIfEnabled();
+      return jsonPayload(res);
+    }
+
     if (pathname === '/api/uninstall' && method === 'POST') {
       const res = await uninstallPlugin({
         pluginId: body?.pluginId,
@@ -225,6 +237,7 @@ const ROUTES = [
   { path: '/api/check-update', method: 'POST' },
   { path: '/api/check-all-updates', method: 'POST' },
   { path: '/api/update', method: 'POST' },
+  { path: '/api/convert', method: 'POST' },
   { path: '/api/uninstall', method: 'POST' },
   { path: '/api/open-dir', method: 'POST' },
 ];
