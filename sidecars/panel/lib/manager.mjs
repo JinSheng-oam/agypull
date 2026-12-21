@@ -222,11 +222,61 @@ function moveDir(src, dst) {
   } catch (err) {
     if (err?.code === 'EXDEV') {
       cpSync(src, dst, { recursive: true, preserveTimestamps: true });
-      removeDirSafe(src);
+      removeDirSafe(src, { ignoreErrors: true });
       return;
     }
     throw err;
   }
+}
+
+/**
+ * Overwrite `targetDir` in-place from `sourceDir` when Windows prevents renaming `targetDir`
+ * because a running Node MCP server holds the directory handle.
+ * Returns `{ ok: true, updatedCount, skippedFiles }`.
+ */
+function copyDirInPlace(sourceDir, targetDir) {
+  clearReadOnlyRecursive(targetDir);
+  let updatedCount = 0;
+  const skippedFiles = [];
+
+  const walk = (src, dst, rel = '') => {
+    ensureDir(dst);
+    let entries;
+    try {
+      entries = readdirSync(src, { withFileTypes: true });
+    } catch (err) {
+      skippedFiles.push(rel || src);
+      return;
+    }
+    for (const entry of entries) {
+      const sFull = join(src, entry.name);
+      const dFull = join(dst, entry.name);
+      const nextRel = rel ? join(rel, entry.name) : entry.name;
+      if (entry.isDirectory()) {
+        walk(sFull, dFull, nextRel);
+      } else {
+        try {
+          if (existsSync(dFull)) {
+            try {
+              chmodSync(dFull, 0o666);
+            } catch {
+              // ignore
+            }
+          }
+          cpSync(sFull, dFull, { force: true, preserveTimestamps: true });
+          updatedCount++;
+        } catch (err) {
+          skippedFiles.push(nextRel);
+        }
+      }
+    }
+  };
+
+  walk(sourceDir, targetDir);
+  if (updatedCount === 0 && skippedFiles.length > 0) {
+    throw new GitError('LOCKED', `目标目录完全被占用，无法写入：${skippedFiles[0]}`);
+  }
+  return { ok: true, updatedCount, skippedFiles };
 }
 
 export async function installFromGitHub({
@@ -492,6 +542,49 @@ export async function updatePlugin({
       }
 
       if (isLockError(swapErr)) {
+        // Fallback: overwrite files in-place (works on Windows when a running Node MCP server
+        // holds the directory handle so renameSync fails with EPERM, yet files stay writable).
+        try {
+          const inPlace = copyDirInPlace(tempNewDir, plugin.path);
+          removeDirSafe(tempNewDir, { ignoreErrors: true });
+          const newGitInfo = await getLocalGitInfo(plugin.path);
+          const now = new Date().toISOString();
+          const state = readState(dataDir);
+          const existing = state.plugins[plugin.id] || {};
+          state.plugins[plugin.id] = {
+            ...existing,
+            managedByAgyPull: true,
+            repoSlug: plugin.repoSlug,
+            repoUrl: plugin.repoUrl,
+            repoWebUrl: plugin.repoWebUrl,
+            ref: plugin.branch || newGitInfo.branch || '',
+            previousCommitSha: plugin.commitSha || '',
+            commitSha: newGitInfo.commitSha || '',
+            latestCommitSha: newGitInfo.commitSha || '',
+            updatedAt: now,
+            lastCheckedAt: now,
+          };
+          delete state.pendingUpdates[plugin.id];
+          writeState(state, dataDir);
+
+          return {
+            ok: true,
+            pendingRestart: false,
+            inPlace: true,
+            pluginId: plugin.id,
+            previousShortSha: plugin.shortSha,
+            shortSha: newGitInfo.shortSha || '',
+            restoredConfigs,
+            skippedFiles: inPlace.skippedFiles,
+            backupDir,
+            message: `已热覆盖更新至 ${newGitInfo.shortSha || '最新版本'}${
+              restoredConfigs.length ? `（已保留 ${restoredConfigs.length} 个本地配置）` : ''
+            }`,
+          };
+        } catch {
+          // Truly locked — fall back to staging
+        }
+
         const stagingDir = join(
           getStagingDir(dataDir),
           `${plugin.scope}-${sanitizeDirName(plugin.dirName)}`
@@ -662,6 +755,53 @@ export async function convertToGitHubPlugin({
       }
 
       if (isLockError(swapErr)) {
+        // Fallback: overwrite files in-place (works on Windows when a running Node MCP server
+        // holds the directory handle so renameSync fails with EPERM, yet files stay writable).
+        try {
+          const inPlace = copyDirInPlace(tempNewDir, plugin.path);
+          removeDirSafe(tempNewDir, { ignoreErrors: true });
+          const newGitInfo = await getLocalGitInfo(plugin.path);
+          const now = new Date().toISOString();
+          const state = readState(dataDir);
+          const existing = state.plugins[plugin.id] || {};
+          state.plugins[plugin.id] = {
+            ...existing,
+            managedByAgyPull: true,
+            repoSlug: parsed.slug,
+            repoUrl: parsed.url,
+            repoWebUrl: parsed.webUrl,
+            ref: parsed.ref || newGitInfo.branch || '',
+            previousCommitSha: plugin.commitSha || '',
+            commitSha: newGitInfo.commitSha || '',
+            latestCommitSha: newGitInfo.commitSha || '',
+            installedAt: existing.installedAt || now,
+            convertedAt: now,
+            updatedAt: now,
+            lastCheckedAt: now,
+          };
+          delete state.pendingUpdates[plugin.id];
+          writeState(state, dataDir);
+
+          return {
+            ok: true,
+            pendingRestart: false,
+            inPlace: true,
+            pluginId: plugin.id,
+            repoSlug: parsed.slug,
+            shortSha: newGitInfo.shortSha || '',
+            restoredConfigs,
+            skippedFiles: inPlace.skippedFiles,
+            backupDir,
+            depsInstalled,
+            depsWarning,
+            message: `已热覆盖转为 ${parsed.slug} (${newGitInfo.shortSha || 'HEAD'})${
+              restoredConfigs.length ? `，保留了 ${restoredConfigs.length} 个本地配置` : ''
+            }`,
+          };
+        } catch {
+          // Truly locked — fall back to staging
+        }
+
         const stagingDir = join(
           getStagingDir(dataDir),
           `${plugin.scope}-${sanitizeDirName(plugin.dirName)}`
@@ -800,11 +940,25 @@ export async function applyPendingUpdates({ globalDir, projectRoot, dataDir } = 
       if (existsSync(targetPath)) {
         restoreLocalConfigFiles(targetPath, stagedPath);
         cpSync(targetPath, backupDir, { recursive: true, preserveTimestamps: true });
-        moveDir(targetPath, oldParkedDir);
-        movedOld = true;
+        try {
+          moveDir(targetPath, oldParkedDir);
+          movedOld = true;
+          moveDir(stagedPath, targetPath);
+        } catch (swapErr) {
+          if (movedOld && !existsSync(targetPath) && existsSync(oldParkedDir)) {
+            try {
+              moveDir(oldParkedDir, targetPath);
+            } catch {
+              cpSync(backupDir, targetPath, { recursive: true, preserveTimestamps: true });
+            }
+          }
+          if (!isLockError(swapErr)) throw swapErr;
+          copyDirInPlace(stagedPath, targetPath);
+          removeDirSafe(stagedPath, { ignoreErrors: true });
+        }
+      } else {
+        moveDir(stagedPath, targetPath);
       }
-
-      moveDir(stagedPath, targetPath);
       if (movedOld) removeDirSafe(oldParkedDir, { ignoreErrors: true });
 
       const gitInfo = await getLocalGitInfo(targetPath);
