@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkGitAvailable, getActiveProxySummary } from './lib/github.mjs';
 import {
+  applyPendingUpdates,
   checkAllUpdates,
   checkPluginUpdate,
   convertToGitHubPlugin,
@@ -256,6 +257,11 @@ function renderIndexHtml({ standalone = false } = {}) {
 }
 
 async function startWithSidecarSdk() {
+  try {
+    await applyPendingUpdates();
+  } catch {
+    // non-fatal on boot
+  }
   const { Response, SidecarApp } = await import('sidecar_sdk');
   const app = new SidecarApp();
 
@@ -296,6 +302,7 @@ async function startWithSidecarSdk() {
 }
 
 function startStandalone() {
+  void applyPendingUpdates().catch(() => {});
   const port = Number(process.env.PORT || 18421);
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);

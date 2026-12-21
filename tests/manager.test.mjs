@@ -5,13 +5,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { runGit } from '../sidecars/panel/lib/github.mjs';
 import {
+  applyPendingUpdates,
   checkPluginUpdate,
   convertToGitHubPlugin,
   installFromGitHub,
   uninstallPlugin,
   updatePlugin,
 } from '../sidecars/panel/lib/manager.mjs';
-import { isPathStrictlyInside, makePluginKey } from '../sidecars/panel/lib/paths.mjs';
+import { isPathStrictlyInside, makePluginKey, readState, writeState } from '../sidecars/panel/lib/paths.mjs';
 import { scanAllPlugins } from '../sidecars/panel/lib/scanner.mjs';
 
 async function initGitRepo(dir, files) {
@@ -214,6 +215,52 @@ test('convertToGitHubPlugin converts unmanaged local plugin with backup and conf
     assert.equal(converted.sourceType, 'managed');
     assert.equal(converted.repoSlug, 'octocat/my-local');
     assert.equal(converted.version, '1.2.0');
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('applyPendingUpdates applies staged update and clears pendingRestart flag', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'agypull-pending-'));
+  const globalDir = join(temp, 'global');
+  const dataDir = join(temp, 'data');
+  const targetDir = join(globalDir, 'locked-plugin');
+  const stagedDir = join(dataDir, 'staging', 'global-locked-plugin');
+
+  try {
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, 'plugin.json'), JSON.stringify({ name: 'locked-plugin', version: '1.0.0' }));
+    writeFileSync(join(targetDir, '.env'), 'KEEP=yes\n');
+
+    await initGitRepo(stagedDir, {
+      'plugin.json': JSON.stringify({ name: 'locked-plugin', version: '2.0.0' }),
+    });
+
+    const pluginId = makePluginKey('global', targetDir);
+    const st = readState(dataDir);
+    st.pendingUpdates[pluginId] = {
+      stagedPath: stagedDir,
+      targetPath: targetDir,
+      scope: 'global',
+      dirName: 'locked-plugin',
+      repoSlug: 'octocat/locked-plugin',
+      repoUrl: 'https://github.com/octocat/locked-plugin.git',
+      repoWebUrl: 'https://github.com/octocat/locked-plugin',
+      ref: 'main',
+    };
+    writeState(st, dataDir);
+
+    const res = await applyPendingUpdates({ globalDir, dataDir });
+    assert.deepEqual(res.applied, [pluginId]);
+    assert.equal(res.remaining.length, 0);
+
+    const after = await scanAllPlugins({ globalDir, dataDir });
+    const p = after.plugins.find((x) => x.id === pluginId);
+    assert.equal(p.pendingRestart, false);
+    assert.equal(p.sourceType, 'managed');
+    assert.equal(p.version, '2.0.0');
+    assert.equal(p.repoSlug, 'octocat/locked-plugin');
+    assert.equal(readFileSync(join(targetDir, '.env'), 'utf8'), 'KEEP=yes\n');
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

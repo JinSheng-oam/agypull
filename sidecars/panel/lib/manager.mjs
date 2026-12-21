@@ -503,7 +503,14 @@ export async function updatePlugin({
         state.pendingUpdates[plugin.id] = {
           stagedPath: stagingDir,
           targetPath: plugin.path,
+          scope: plugin.scope,
+          dirName: plugin.dirName,
+          repoSlug: plugin.repoSlug,
+          repoUrl: plugin.repoUrl,
+          repoWebUrl: plugin.repoWebUrl,
+          ref: plugin.branch || stagedGit.branch || '',
           commitSha: stagedGit.commitSha || '',
+          previousCommitSha: plugin.commitSha || '',
           stagedAt: new Date().toISOString(),
         };
         writeState(state, dataDir);
@@ -666,7 +673,14 @@ export async function convertToGitHubPlugin({
         state.pendingUpdates[plugin.id] = {
           stagedPath: stagingDir,
           targetPath: plugin.path,
+          scope: plugin.scope,
+          dirName: plugin.dirName,
+          repoSlug: parsed.slug,
+          repoUrl: parsed.url,
+          repoWebUrl: parsed.webUrl,
+          ref: parsed.ref || stagedGit.branch || '',
           commitSha: stagedGit.commitSha || '',
+          previousCommitSha: plugin.commitSha || '',
           stagedAt: new Date().toISOString(),
         };
         writeState(state, dataDir);
@@ -733,6 +747,107 @@ export async function convertToGitHubPlugin({
   } finally {
     removeDirSafe(tempRoot, { ignoreErrors: true });
   }
+}
+
+/**
+ * Apply any staged updates/conversions saved in `state.pendingUpdates` (typically on startup
+ * after Antigravity restarts and releases file locks).
+ */
+export async function applyPendingUpdates({ globalDir, projectRoot, dataDir } = {}) {
+  const state = readState(dataDir);
+  const entries = Object.entries(state.pendingUpdates || {});
+  if (!entries.length) {
+    return { ok: true, applied: [], remaining: [] };
+  }
+
+  const applied = [];
+  const remaining = [];
+  const backupsDir = getBackupsDir(dataDir);
+  let stateDirty = false;
+
+  for (const [pluginId, pending] of entries) {
+    const stagedPath = pending?.stagedPath ? resolve(pending.stagedPath) : '';
+    const targetPath = pending?.targetPath ? resolve(pending.targetPath) : '';
+
+    if (!stagedPath || !targetPath || !existsSync(stagedPath)) {
+      delete state.pendingUpdates[pluginId];
+      stateDirty = true;
+      continue;
+    }
+
+    const baseDir = dirname(targetPath);
+    if (!isDirectChildOf(baseDir, targetPath)) {
+      delete state.pendingUpdates[pluginId];
+      stateDirty = true;
+      continue;
+    }
+
+    const validation = validatePluginDir(stagedPath);
+    if (!validation.valid) {
+      removeDirSafe(stagedPath, { ignoreErrors: true });
+      delete state.pendingUpdates[pluginId];
+      stateDirty = true;
+      continue;
+    }
+
+    const tempRoot = createTempWorkDir('agypull-apply-');
+    const oldParkedDir = join(tempRoot, 'old-parked');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupDir = join(backupsDir, `${sanitizeDirName(pending.dirName || 'plugin')}-pending-${stamp}`);
+    let movedOld = false;
+
+    try {
+      if (existsSync(targetPath)) {
+        restoreLocalConfigFiles(targetPath, stagedPath);
+        cpSync(targetPath, backupDir, { recursive: true, preserveTimestamps: true });
+        moveDir(targetPath, oldParkedDir);
+        movedOld = true;
+      }
+
+      moveDir(stagedPath, targetPath);
+      if (movedOld) removeDirSafe(oldParkedDir, { ignoreErrors: true });
+
+      const gitInfo = await getLocalGitInfo(targetPath);
+      const now = new Date().toISOString();
+      const existing = state.plugins[pluginId] || {};
+      const commitSha = gitInfo.commitSha || pending.commitSha || existing.commitSha || '';
+      state.plugins[pluginId] = {
+        ...existing,
+        managedByAgyPull: true,
+        repoSlug: pending.repoSlug || gitInfo.github?.slug || existing.repoSlug || '',
+        repoUrl: pending.repoUrl || gitInfo.github?.url || existing.repoUrl || '',
+        repoWebUrl: pending.repoWebUrl || gitInfo.github?.webUrl || existing.repoWebUrl || '',
+        ref: pending.ref || gitInfo.branch || existing.ref || '',
+        previousCommitSha: pending.previousCommitSha || existing.commitSha || '',
+        commitSha,
+        latestCommitSha: commitSha,
+        updatedAt: now,
+        lastCheckedAt: now,
+      };
+      delete state.pendingUpdates[pluginId];
+      stateDirty = true;
+      applied.push(pluginId);
+    } catch (err) {
+      if (movedOld && !existsSync(targetPath) && existsSync(oldParkedDir)) {
+        try {
+          moveDir(oldParkedDir, targetPath);
+        } catch {
+          if (existsSync(backupDir)) {
+            cpSync(backupDir, targetPath, { recursive: true, preserveTimestamps: true });
+          }
+        }
+      }
+      remaining.push({ pluginId, error: err?.message || String(err) });
+    } finally {
+      removeDirSafe(tempRoot, { ignoreErrors: true });
+    }
+  }
+
+  if (stateDirty) {
+    writeState(state, dataDir);
+  }
+
+  return { ok: true, applied, remaining };
 }
 
 export async function uninstallPlugin({
