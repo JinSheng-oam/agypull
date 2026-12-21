@@ -1,4 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -72,7 +74,7 @@ async function listPageTargets(port, timeoutMs = 2000) {
   }
 }
 
-function cdpEvaluate(wsUrl, expression, timeoutMs = 2500) {
+function cdpEvaluate(wsUrl, expression, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
     if (typeof globalThis.WebSocket !== 'function') {
       reject(new Error('当前 Node 运行时不支持 WebSocket。'));
@@ -129,21 +131,140 @@ function cdpEvaluate(wsUrl, expression, timeoutMs = 2500) {
   });
 }
 
-function buildMountExpression(payload) {
+// ---------------------------------------------------------------------------
+// Localhost-only token-protected bridge server for the topbar popover
+// ---------------------------------------------------------------------------
+
+let bridgeServer = null;
+let bridgePort = 0;
+let bridgeToken = '';
+let bridgeDispatchFn = null;
+
+function setCorsHeaders(req, res) {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-AgyPull-Token');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+export async function ensureBridgeServer(dispatchFn) {
+  if (dispatchFn) bridgeDispatchFn = dispatchFn;
+  if (bridgeServer && bridgePort > 0) {
+    return { port: bridgePort, token: bridgeToken };
+  }
+
+  bridgeToken = randomBytes(32).toString('hex');
+  bridgeServer = createServer(async (req, res) => {
+    setCorsHeaders(req, res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const token = String(req.headers['x-agypull-token'] || '');
+    if (!token || token !== bridgeToken) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '无效的桥接令牌。' }));
+      return;
+    }
+
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (!url.pathname.startsWith('/api/')) {
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '未知接口。' }));
+      return;
+    }
+
+    let body = {};
+    if (req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (raw) {
+        try {
+          body = JSON.parse(raw);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: '无效的 JSON 请求体。' }));
+          return;
+        }
+      }
+    }
+
+    if (!bridgeDispatchFn) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '桥接未初始化。' }));
+      return;
+    }
+
+    try {
+      const out = await bridgeDispatchFn(url.pathname, req.method || 'GET', body, null);
+      res.writeHead(out.status || 200, {
+        'Content-Type': out.contentType || 'application/json; charset=utf-8',
+      });
+      res.end(out.body);
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: err?.message || '内部错误。' }));
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    bridgeServer.once('error', reject);
+    bridgeServer.listen(0, '127.0.0.1', () => {
+      const addr = bridgeServer.address();
+      bridgePort = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve();
+    });
+  });
+
+  bridgeServer.unref?.();
+  return { port: bridgePort, token: bridgeToken };
+}
+
+export function stopBridgeServer() {
+  if (bridgeServer) {
+    try {
+      bridgeServer.close();
+    } catch {
+      // ignore
+    }
+    bridgeServer = null;
+    bridgePort = 0;
+    bridgeToken = '';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// In-page Shadow DOM capsule + full interactive dropdown popover
+// ---------------------------------------------------------------------------
+
+function buildMountExpression(payload, bridge) {
   const plugins = Array.isArray(payload?.plugins) ? payload.plugins : [];
-  const safeData = JSON.stringify({
+  const safePayload = JSON.stringify({
     total: Number(payload?.total ?? plugins.length),
     updates: Number(payload?.updates || 0),
     pendingRestart: Number(payload?.pendingRestart || 0),
-    plugins: plugins.slice(0, 40).map((p) => ({
+    bridgePort: Number(bridge?.port || 0),
+    bridgeToken: String(bridge?.token || ''),
+    plugins: plugins.slice(0, 50).map((p) => ({
+      id: String(p.id || ''),
       name: String(p.displayName || p.name || p.dirName || ''),
       dirName: String(p.dirName || ''),
-      scope: p.scope === 'project' ? '项目' : '全局',
+      scope: p.scope === 'project' ? 'project' : 'global',
       sourceType: String(p.sourceType || 'unmanaged'),
       version: String(p.version || ''),
       shortSha: String(p.shortSha || ''),
       repoSlug: String(p.repoSlug || ''),
+      repoUrl: String(p.repoUrl || ''),
       repoWebUrl: String(p.repoWebUrl || ''),
+      isSelf: Boolean(p.isSelf),
       updateAvailable: Boolean(p.updateAvailable),
       pendingRestart: Boolean(p.pendingRestart),
     })),
@@ -152,9 +273,11 @@ function buildMountExpression(payload) {
   return `(() => {
     const ID = ${JSON.stringify(HOST_ELEMENT_ID)};
     const UM_ID = ${JSON.stringify(USAGE_MONITOR_CAPSULE_ID)};
-    const data = ${safeData};
+    const payload = ${safePayload};
 
-    const escapeHtml = (s) => String(s ?? '')
+    window.__agypullBridge = { port: payload.bridgePort, token: payload.bridgeToken };
+
+    const esc = (s) => String(s ?? '')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
@@ -167,6 +290,48 @@ function buildMountExpression(payload) {
       return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     };
 
+    const getColors = () => {
+      const d = detectDark();
+      return {
+        bg: d ? 'rgba(32, 32, 36, 0.97)' : 'rgba(255, 255, 255, 0.98)',
+        cardBg: d ? '#27272c' : '#f4f5f7',
+        border: d ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.10)',
+        fg: d ? '#f4f4f5' : '#18181b',
+        muted: d ? '#a1a1aa' : '#6b7280',
+        accent: d ? '#60a5fa' : '#2563eb',
+        accentBg: d ? 'rgba(96, 165, 250, 0.16)' : 'rgba(37, 99, 235, 0.10)',
+        danger: d ? '#f87171' : '#dc2626',
+        dangerBg: d ? 'rgba(248, 113, 113, 0.16)' : 'rgba(220, 38, 38, 0.10)',
+        warn: d ? '#fbbf24' : '#d97706',
+        warnBg: d ? 'rgba(251, 191, 36, 0.16)' : 'rgba(217, 119, 6, 0.12)',
+        ok: d ? '#4ade80' : '#16a34a',
+        okBg: d ? 'rgba(74, 222, 128, 0.16)' : 'rgba(22, 163, 74, 0.12)',
+        shadow: d
+          ? '0 12px 34px rgba(0,0,0,0.48), 0 0 0 1px rgba(255,255,255,0.07)'
+          : '0 12px 32px rgba(0,0,0,0.14), 0 2px 6px rgba(0,0,0,0.06)',
+      };
+    };
+
+    const api = async (path, method = 'GET', body) => {
+      const br = window.__agypullBridge;
+      if (!br || !br.port || !br.token) {
+        throw new Error('桥接未就绪，请稍候。');
+      }
+      const res = await fetch('http://127.0.0.1:' + br.port + path, {
+        method,
+        headers: {
+          'X-AgyPull-Token': br.token,
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: method === 'POST' ? JSON.stringify(body || {}) : undefined,
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || ('请求失败 (' + res.status + ')'));
+      }
+      return data;
+    };
+
     let host = document.getElementById(ID);
     const isNew = !host;
     if (!host) {
@@ -174,123 +339,37 @@ function buildMountExpression(payload) {
       host.id = ID;
       host.setAttribute('aria-label', 'AgyPull');
       host.attachShadow({ mode: 'open' });
-      host.dataset.open = '0';
+      host.__state = {
+        open: false,
+        busy: false,
+        banner: null,
+        convertId: null,
+        uninstallId: null,
+        unmanagedConfirmed: false,
+        plugins: payload.plugins,
+        total: payload.total,
+        updates: payload.updates,
+        pendingRestart: payload.pendingRestart,
+      };
       document.body.appendChild(host);
+    } else {
+      host.__state.plugins = payload.plugins;
+      host.__state.total = payload.total;
+      host.__state.updates = payload.updates;
+      host.__state.pendingRestart = payload.pendingRestart;
     }
 
+    const st = host.__state;
     const root = host.shadowRoot;
-    const isOpen = host.dataset.open === '1';
-    const isDark = detectDark();
-
-    const bg = isDark ? 'rgba(32, 32, 36, 0.96)' : 'rgba(255, 255, 255, 0.98)';
-    const cardBg = isDark ? '#27272c' : '#f4f5f7';
-    const border = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.10)';
-    const fg = isDark ? '#f4f4f5' : '#18181b';
-    const muted = isDark ? '#a1a1aa' : '#6b7280';
-    const accent = isDark ? '#60a5fa' : '#2563eb';
-    const warn = isDark ? '#fbbf24' : '#d97706';
-    const ok = isDark ? '#4ade80' : '#16a34a';
-    const shadow = isDark
-      ? '0 10px 30px rgba(0,0,0,0.45), 0 0 0 1px rgba(255,255,255,0.06)'
-      : '0 10px 28px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.06)';
-
-    const updateText = data.updates > 0
-      ? '<span class="sep">|</span><span class="badge update">' + data.updates + ' 更新</span>'
-      : '';
-    const restartText = data.pendingRestart > 0
-      ? '<span class="sep">|</span><span class="badge warn">' + data.pendingRestart + ' 待重启</span>'
-      : '';
-
-    const rowsHtml = data.plugins.length
-      ? data.plugins.map((p) => {
-          const dotColor = p.updateAvailable ? accent : p.sourceType === 'unmanaged' ? warn : ok;
-          const srcLabel = p.sourceType === 'managed' ? 'AgyPull' : p.sourceType === 'git-manual' ? 'Git' : '未托管';
-          const ver = [p.version ? 'v' + p.version : '', p.shortSha].filter(Boolean).join(' · ');
-          const repoHtml = p.repoWebUrl && /^https:\\/\\/github\\.com\\//.test(p.repoWebUrl)
-            ? '<a class="row-link" href="' + escapeHtml(p.repoWebUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(p.repoSlug || 'GitHub') + '</a>'
-            : '<span class="row-dir">' + escapeHtml(p.dirName) + '</span>';
-          const tagHtml = p.updateAvailable
-            ? '<span class="tag update">可更新</span>'
-            : p.pendingRestart
-              ? '<span class="tag warn">待重启</span>'
-              : '<span class="tag">' + escapeHtml(srcLabel) + '</span>';
-          return (
-            '<div class="row">' +
-              '<div class="row-main">' +
-                '<span class="row-dot" style="background:' + dotColor + '"></span>' +
-                '<span class="row-name" title="' + escapeHtml(p.name) + '">' + escapeHtml(p.name) + '</span>' +
-                tagHtml +
-              '</div>' +
-              '<div class="row-meta">' +
-                '<span class="meta-chip">' + escapeHtml(p.scope) + '</span>' +
-                (ver ? '<span class="mono">' + escapeHtml(ver) + '</span>' : '') +
-                repoHtml +
-              '</div>' +
-            '</div>'
-          );
-        }).join('')
-      : '<div class="empty">暂无已安装插件</div>';
-
-    root.innerHTML =
-      '<style>' +
-        ':host { position: fixed; top: 6px; z-index: 2147482900; pointer-events: auto; -webkit-app-region: no-drag; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }' +
-        '.wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; }' +
-        '.pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid ' + border + '; background: ' + bg + '; color: ' + fg + '; font-size: 11.5px; line-height: 1; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,0.08); backdrop-filter: blur(8px); cursor: pointer; user-select: none; }' +
-        '.pill:hover, .pill.active { border-color: ' + accent + '; }' +
-        '.dot { width: 6px; height: 6px; border-radius: 50%; background: ' + (data.updates > 0 ? accent : ok) + '; flex-shrink: 0; }' +
-        '.name { font-weight: 600; }' +
-        '.count { color: ' + muted + '; font-variant-numeric: tabular-nums; }' +
-        '.sep { color: ' + border + '; }' +
-        '.badge.update { color: ' + accent + '; font-weight: 600; }' +
-        '.badge.warn { color: ' + warn + '; font-weight: 600; }' +
-        '.popover { position: absolute; top: 34px; right: 0; width: 320px; max-height: 360px; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid ' + border + '; background: ' + bg + '; color: ' + fg + '; box-shadow: ' + shadow + '; backdrop-filter: blur(14px); overflow: hidden; }' +
-        '.popover[hidden] { display: none; }' +
-        '.pop-head { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px 9px; border-bottom: 1px solid ' + border + '; }' +
-        '.pop-title { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }' +
-        '.pop-sub { font-size: 11.5px; color: ' + muted + '; }' +
-        '.pop-body { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }' +
-        '.row { padding: 8px 10px; border-radius: 10px; background: ' + cardBg + '; display: flex; flex-direction: column; gap: 4px; }' +
-        '.row-main { display: flex; align-items: center; gap: 6px; min-width: 0; }' +
-        '.row-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }' +
-        '.row-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }' +
-        '.tag { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; color: ' + muted + '; background: ' + bg + '; border: 1px solid ' + border + '; flex-shrink: 0; }' +
-        '.tag.update { color: ' + accent + '; border-color: ' + accent + '; font-weight: 600; }' +
-        '.tag.warn { color: ' + warn + '; border-color: ' + warn + '; font-weight: 600; }' +
-        '.row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px; color: ' + muted + '; }' +
-        '.meta-chip { padding: 0 5px; border-radius: 4px; background: ' + bg + '; border: 1px solid ' + border + '; font-size: 10.5px; }' +
-        '.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; }' +
-        '.row-link { color: ' + muted + '; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }' +
-        '.row-link:hover { color: ' + accent + '; text-decoration: underline; }' +
-        '.row-dir { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; }' +
-        '.empty { padding: 20px 10px; text-align: center; font-size: 12px; color: ' + muted + '; }' +
-      '</style>' +
-      '<div class="wrap">' +
-        '<button class="pill' + (isOpen ? ' active' : '') + '" type="button" title="展开/收起 AgyPull 插件列表">' +
-          '<span class="dot"></span>' +
-          '<span class="name">AgyPull</span>' +
-          '<span class="count">' + data.total + '</span>' +
-          updateText + restartText +
-        '</button>' +
-        '<div class="popover"' + (isOpen ? '' : ' hidden') + '>' +
-          '<div class="pop-head">' +
-            '<span class="pop-title">AgyPull 插件</span>' +
-            '<span class="pop-sub">' + data.total + ' 个已安装' + (data.updates > 0 ? ' · ' + data.updates + ' 个可更新' : '') + '</span>' +
-          '</div>' +
-          '<div class="pop-body">' + rowsHtml + '</div>' +
-        '</div>' +
-      '</div>';
 
     const positionPill = () => {
       try {
         const pill = root.querySelector('.pill');
         const pillWidth = pill ? pill.getBoundingClientRect().width : 92;
-        const anchorIds = [UM_ID];
         let rightEdge = window.innerWidth - 180;
-
-        for (const aId of anchorIds) {
-          const el = document.getElementById(aId);
-          if (!el) continue;
-          const r = el.getBoundingClientRect();
+        const um = document.getElementById(UM_ID);
+        if (um) {
+          const r = um.getBoundingClientRect();
           if (r.width > 0 && r.left > 80 && r.top < 80) {
             rightEdge = Math.min(rightEdge, r.left - 8);
           }
@@ -302,59 +381,436 @@ function buildMountExpression(payload) {
             rightEdge = Math.min(rightEdge, r.left - 8);
           }
         }
-
         const left = Math.max(160, Math.round(rightEdge - pillWidth));
         host.style.left = left + 'px';
         host.style.right = 'auto';
-
-        // Match vertical center with usage-monitor capsule when present
-        const um = document.getElementById(UM_ID);
         if (um) {
           const ur = um.getBoundingClientRect();
           if (ur.height > 0 && ur.top < 80) {
-            const top = Math.max(2, Math.round(ur.top + (ur.height - 26) / 2));
-            host.style.top = top + 'px';
+            host.style.top = Math.max(2, Math.round(ur.top + (ur.height - 26) / 2)) + 'px';
           }
         }
       } catch {}
     };
 
-    const pillBtn = root.querySelector('.pill');
-    const popoverEl = root.querySelector('.popover');
-    if (pillBtn && popoverEl) {
-      pillBtn.addEventListener('click', (e) => {
+    const setBanner = (text, type = 'info') => {
+      st.banner = text ? { text, type } : null;
+      renderPopover();
+    };
+
+    const refreshState = async () => {
+      const data = await api('/api/state', 'GET');
+      st.plugins = data.plugins || [];
+      st.total = st.plugins.length;
+      st.updates = st.plugins.filter((p) => p.updateAvailable).length;
+      st.pendingRestart = st.plugins.filter((p) => p.pendingRestart).length;
+      renderPill();
+      renderPopover();
+    };
+
+    const renderPill = () => {
+      const pill = root.querySelector('.pill');
+      if (!pill) return;
+      const c = getColors();
+      const updateText = st.updates > 0
+        ? '<span class="sep">|</span><span class="badge update">' + st.updates + ' 更新</span>'
+        : '';
+      const restartText = st.pendingRestart > 0
+        ? '<span class="sep">|</span><span class="badge warn">' + st.pendingRestart + ' 待重启</span>'
+        : '';
+      pill.classList.toggle('active', st.open);
+      pill.innerHTML =
+        '<span class="dot" style="background:' + (st.updates > 0 ? c.accent : c.ok) + '"></span>' +
+        '<span class="name">AgyPull</span>' +
+        '<span class="count">' + st.total + '</span>' +
+        updateText + restartText;
+      positionPill();
+    };
+
+    const renderPopover = () => {
+      const pop = root.querySelector('.popover');
+      if (!pop) return;
+      pop.hidden = !st.open;
+      if (!st.open) return;
+
+      const sub = root.querySelector('.pop-sub');
+      if (sub) {
+        sub.textContent = st.total + ' 个已安装' + (st.updates > 0 ? ' · ' + st.updates + ' 个可更新' : '');
+      }
+
+      const checkBtn = root.querySelector('#pop-check-all');
+      if (checkBtn) {
+        checkBtn.disabled = st.busy;
+        checkBtn.classList.toggle('spinning', st.busy);
+      }
+      const installBtn = root.querySelector('#pop-install-btn');
+      if (installBtn) installBtn.disabled = st.busy;
+
+      const bannerEl = root.querySelector('#pop-banner');
+      if (bannerEl) {
+        if (st.banner) {
+          bannerEl.hidden = false;
+          bannerEl.className = 'banner ' + st.banner.type;
+          bannerEl.innerHTML = '<span>' + esc(st.banner.text) + '</span><button class="banner-close" type="button">×</button>';
+          bannerEl.querySelector('.banner-close').onclick = () => setBanner(null);
+        } else {
+          bannerEl.hidden = true;
+        }
+      }
+
+      const body = root.querySelector('.pop-body');
+      if (!body) return;
+      const c = getColors();
+
+      if (!st.plugins.length) {
+        body.innerHTML = '<div class="empty">暂无已安装插件，可在上方输入 GitHub 仓库地址安装。</div>';
+        return;
+      }
+
+      body.innerHTML = st.plugins.map((p) => {
+        const dotColor = p.updateAvailable ? c.accent : p.sourceType === 'unmanaged' ? c.warn : c.ok;
+        const srcLabel = p.sourceType === 'managed' ? 'AgyPull' : p.sourceType === 'git-manual' ? 'Git' : '未托管';
+        const scopeLabel = p.scope === 'project' ? '项目' : '全局';
+        const ver = [p.version ? 'v' + p.version : '', p.shortSha].filter(Boolean).join(' · ');
+        const tagHtml = p.updateAvailable
+          ? '<span class="tag update">可更新</span>'
+          : p.pendingRestart
+            ? '<span class="tag warn">待重启</span>'
+            : '<span class="tag">' + esc(srcLabel) + '</span>';
+        const repoHtml = p.repoWebUrl && /^https:\\/\\/github\\.com\\//.test(p.repoWebUrl)
+          ? '<a class="row-link" href="' + esc(p.repoWebUrl) + '" target="_blank" rel="noopener noreferrer" title="' + esc(p.repoSlug) + '">' + esc(p.repoSlug || 'GitHub') + '</a>'
+          : '<span class="row-dir">' + esc(p.dirName) + '</span>';
+
+        const hasRepo = Boolean(p.repoUrl);
+        const convertOpen = st.convertId === p.id;
+        const uninstallOpen = st.uninstallId === p.id;
+
+        const actionsHtml =
+          '<div class="row-actions">' +
+            (p.updateAvailable && hasRepo ? '<button class="act primary" type="button" data-act="update" data-id="' + esc(p.id) + '"' + (st.busy ? ' disabled' : '') + '>更新</button>' : '') +
+            (hasRepo ? '<button class="act" type="button" data-act="check" data-id="' + esc(p.id) + '"' + (st.busy ? ' disabled' : '') + '>检查</button>' : '') +
+            (!hasRepo && !p.isSelf ? '<button class="act" type="button" data-act="toggle-convert" data-id="' + esc(p.id) + '"' + (st.busy ? ' disabled' : '') + '>转为 GitHub</button>' : '') +
+            '<button class="act" type="button" data-act="open-dir" data-id="' + esc(p.id) + '">目录</button>' +
+            (!p.isSelf ? '<button class="act danger" type="button" data-act="toggle-uninstall" data-id="' + esc(p.id) + '"' + (st.busy ? ' disabled' : '') + '>卸载</button>' : '') +
+          '</div>';
+
+        const convertHtml = convertOpen
+          ? '<div class="inline-panel">' +
+              '<input class="in-input" type="text" data-role="convert-repo" placeholder="owner/repo 或 GitHub URL" spellcheck="false" />' +
+              '<div class="in-row">' +
+                '<input class="in-input" type="text" data-role="convert-ref" placeholder="分支/Tag（可选）" spellcheck="false" />' +
+                '<button class="act primary" type="button" data-act="do-convert" data-id="' + esc(p.id) + '">转换</button>' +
+                '<button class="act" type="button" data-act="cancel-inline">取消</button>' +
+              '</div>' +
+              '<div class="in-hint">自动备份原目录并保留 .env / *.local.* 配置</div>' +
+            '</div>'
+          : '';
+
+        const uninstallHtml = uninstallOpen
+          ? '<div class="inline-panel danger-box">' +
+              (p.sourceType === 'unmanaged'
+                ? '<label class="in-check"><input type="checkbox" data-role="confirm-unmanaged"' + (st.unmanagedConfirmed ? ' checked' : '') + ' /><span>确认删除此本地/未托管目录</span></label>'
+                : '<div class="in-hint">确定卸载「' + esc(p.name) + '」？</div>') +
+              '<div class="in-row end">' +
+                '<button class="act" type="button" data-act="cancel-inline">取消</button>' +
+                '<button class="act danger-solid" type="button" data-act="do-uninstall" data-id="' + esc(p.id) + '"' + (p.sourceType === 'unmanaged' && !st.unmanagedConfirmed ? ' disabled' : '') + '>确认卸载</button>' +
+              '</div>' +
+            '</div>'
+          : '';
+
+        return (
+          '<div class="row' + (p.updateAvailable ? ' has-update' : '') + '">' +
+            '<div class="row-main">' +
+              '<span class="row-dot" style="background:' + dotColor + '"></span>' +
+              '<span class="row-name" title="' + esc(p.name) + '">' + esc(p.name) + '</span>' +
+              tagHtml +
+            '</div>' +
+            '<div class="row-meta">' +
+              '<span class="meta-chip">' + esc(scopeLabel) + '</span>' +
+              (ver ? '<span class="mono">' + esc(ver) + '</span>' : '') +
+              repoHtml +
+            '</div>' +
+            actionsHtml +
+            convertHtml +
+            uninstallHtml +
+          '</div>'
+        );
+      }).join('');
+    };
+
+    const runAction = async (fn, pendingText) => {
+      st.busy = true;
+      if (pendingText) setBanner(pendingText, 'info');
+      else renderPopover();
+      try {
+        await fn();
+      } catch (err) {
+        setBanner(err?.message || '操作失败。', 'error');
+      } finally {
+        st.busy = false;
+        renderPopover();
+      }
+    };
+
+    const mountShell = () => {
+      const c = getColors();
+      root.innerHTML =
+        '<style>' +
+          ':host { position: fixed; top: 6px; z-index: 2147482900; pointer-events: auto; -webkit-app-region: no-drag; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }' +
+          '* { box-sizing: border-box; }' +
+          '.wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; }' +
+          '.pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid ' + c.border + '; background: ' + c.bg + '; color: ' + c.fg + '; font-size: 11.5px; line-height: 1; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,0.08); backdrop-filter: blur(8px); cursor: pointer; user-select: none; }' +
+          '.pill:hover, .pill.active { border-color: ' + c.accent + '; }' +
+          '.dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }' +
+          '.name { font-weight: 600; }' +
+          '.count { color: ' + c.muted + '; font-variant-numeric: tabular-nums; }' +
+          '.sep { color: ' + c.border + '; }' +
+          '.badge.update { color: ' + c.accent + '; font-weight: 600; }' +
+          '.badge.warn { color: ' + c.warn + '; font-weight: 600; }' +
+          '.popover { position: absolute; top: 34px; right: 0; width: 356px; max-height: 480px; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid ' + c.border + '; background: ' + c.bg + '; color: ' + c.fg + '; box-shadow: ' + c.shadow + '; backdrop-filter: blur(16px); overflow: hidden; }' +
+          '.popover[hidden] { display: none; }' +
+          '.pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px 8px; border-bottom: 1px solid ' + c.border + '; }' +
+          '.pop-head-left { display: flex; align-items: baseline; gap: 6px; min-width: 0; }' +
+          '.pop-title { font-size: 13px; font-weight: 600; }' +
+          '.pop-sub { font-size: 11px; color: ' + c.muted + '; }' +
+          '.pop-head-right { display: flex; align-items: center; gap: 4px; }' +
+          '.icon-btn { width: 24px; height: 24px; border-radius: 6px; border: 1px solid ' + c.border + '; background: transparent; color: ' + c.fg + '; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; font-size: 13px; padding: 0; }' +
+          '.icon-btn:hover:not(:disabled) { background: ' + c.cardBg + '; }' +
+          '.icon-btn:disabled { opacity: 0.5; cursor: not-allowed; }' +
+          '.install-bar { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid ' + c.border + '; }' +
+          '.in-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border-radius: 7px; border: 1px solid ' + c.border + '; background: ' + c.cardBg + '; color: ' + c.fg + '; font-family: inherit; font-size: 12px; outline: none; }' +
+          '.in-input:focus { border-color: ' + c.accent + '; }' +
+          '.banner { margin: 8px 10px 0; padding: 6px 9px; border-radius: 7px; font-size: 11.5px; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; word-break: break-word; }' +
+          '.banner[hidden] { display: none; }' +
+          '.banner.info { background: ' + c.accentBg + '; color: ' + c.accent + '; }' +
+          '.banner.success { background: ' + c.okBg + '; color: ' + c.ok + '; }' +
+          '.banner.warning { background: ' + c.warnBg + '; color: ' + c.warn + '; }' +
+          '.banner.error { background: ' + c.dangerBg + '; color: ' + c.danger + '; }' +
+          '.banner-close { border: none; background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px; }' +
+          '.pop-body { overflow-y: auto; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 6px; }' +
+          '.row { padding: 8px 10px; border-radius: 10px; background: ' + c.cardBg + '; border: 1px solid transparent; display: flex; flex-direction: column; gap: 5px; }' +
+          '.row.has-update { border-color: ' + c.accent + '; }' +
+          '.row-main { display: flex; align-items: center; gap: 6px; min-width: 0; }' +
+          '.row-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }' +
+          '.row-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }' +
+          '.tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; color: ' + c.muted + '; background: ' + c.bg + '; border: 1px solid ' + c.border + '; flex-shrink: 0; }' +
+          '.tag.update { color: ' + c.accent + '; border-color: ' + c.accent + '; font-weight: 600; }' +
+          '.tag.warn { color: ' + c.warn + '; border-color: ' + c.warn + '; font-weight: 600; }' +
+          '.row-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: ' + c.muted + '; min-width: 0; }' +
+          '.meta-chip { padding: 0 5px; border-radius: 4px; background: ' + c.bg + '; border: 1px solid ' + c.border + '; font-size: 10px; flex-shrink: 0; }' +
+          '.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; flex-shrink: 0; }' +
+          '.row-link { color: ' + c.muted + '; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }' +
+          '.row-link:hover { color: ' + c.accent + '; text-decoration: underline; }' +
+          '.row-dir { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }' +
+          '.row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 1px; }' +
+          '.act { height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid ' + c.border + '; background: ' + c.bg + '; color: ' + c.fg + '; font-family: inherit; font-size: 11px; cursor: pointer; white-space: nowrap; }' +
+          '.act:hover:not(:disabled) { border-color: ' + c.accent + '; }' +
+          '.act:disabled { opacity: 0.45; cursor: not-allowed; }' +
+          '.act.primary { background: ' + c.accent + '; color: #fff; border-color: transparent; font-weight: 500; }' +
+          '.act.danger { color: ' + c.danger + '; }' +
+          '.act.danger-solid { background: ' + c.danger + '; color: #fff; border-color: transparent; font-weight: 500; }' +
+          '.inline-panel { margin-top: 4px; padding: 7px; border-radius: 8px; border: 1px solid ' + c.border + '; background: ' + c.bg + '; display: flex; flex-direction: column; gap: 6px; }' +
+          '.danger-box { border-color: ' + c.danger + '; }' +
+          '.in-row { display: flex; align-items: center; gap: 6px; }' +
+          '.in-row.end { justify-content: flex-end; }' +
+          '.in-hint { font-size: 10.5px; color: ' + c.muted + '; }' +
+          '.in-check { display: flex; align-items: center; gap: 5px; font-size: 11px; color: ' + c.danger + '; cursor: pointer; }' +
+          '.empty { padding: 20px 10px; text-align: center; font-size: 12px; color: ' + c.muted + '; }' +
+          '@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }' +
+          '.spinning svg { animation: spin 0.9s linear infinite; }' +
+        '</style>' +
+        '<div class="wrap">' +
+          '<button class="pill" type="button" title="展开/收起 AgyPull 管理面板"></button>' +
+          '<div class="popover" hidden>' +
+            '<div class="pop-head">' +
+              '<div class="pop-head-left">' +
+                '<span class="pop-title">AgyPull</span>' +
+                '<span class="pop-sub"></span>' +
+              '</div>' +
+              '<div class="pop-head-right">' +
+                '<button id="pop-check-all" class="icon-btn" type="button" title="刷新并检查全部更新">' +
+                  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>' +
+                '</button>' +
+                '<button id="pop-close" class="icon-btn" type="button" title="收起">×</button>' +
+              '</div>' +
+            '</div>' +
+            '<form id="pop-install-form" class="install-bar" autocomplete="off">' +
+              '<input id="pop-repo-input" class="in-input" type="text" placeholder="owner/repo 或 GitHub URL" spellcheck="false" />' +
+              '<button id="pop-install-btn" class="act primary" type="submit" style="height:28px;padding:0 11px;font-size:12px;">安装</button>' +
+            '</form>' +
+            '<div id="pop-banner" class="banner" hidden></div>' +
+            '<div class="pop-body"></div>' +
+          '</div>' +
+        '</div>';
+
+      root.querySelector('.pill').addEventListener('click', (e) => {
         e.stopPropagation();
-        const nextOpen = host.dataset.open !== '1';
-        host.dataset.open = nextOpen ? '1' : '0';
-        popoverEl.hidden = !nextOpen;
-        pillBtn.classList.toggle('active', nextOpen);
-        positionPill();
+        st.open = !st.open;
+        if (st.open) {
+          renderPill();
+          renderPopover();
+          void refreshState().catch(() => {});
+        } else {
+          renderPill();
+          renderPopover();
+        }
       });
+
+      root.querySelector('#pop-close').addEventListener('click', () => {
+        st.open = false;
+        renderPill();
+        renderPopover();
+      });
+
+      root.querySelector('#pop-check-all').addEventListener('click', () => {
+        void runAction(async () => {
+          const res = await api('/api/check-all-updates', 'POST');
+          await refreshState();
+          const errs = (res.results || []).filter((r) => !r.ok);
+          if (errs.length) {
+            setBanner('检查完成：' + res.updatesCount + ' 个可更新，' + errs.length + ' 个失败（' + errs[0].error + '）', 'warning');
+          } else if (res.updatesCount > 0) {
+            setBanner('发现 ' + res.updatesCount + ' 个插件有新版本。', 'info');
+          } else {
+            setBanner('已检查 ' + res.checkedCount + ' 个仓库，全部为最新。', 'success');
+          }
+        }, '正在检查更新...');
+      });
+
+      root.querySelector('#pop-install-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const input = root.querySelector('#pop-repo-input');
+        const repoUrl = input ? input.value.trim() : '';
+        if (!repoUrl) {
+          input?.focus();
+          return;
+        }
+        void runAction(async () => {
+          const res = await api('/api/install', 'POST', { repoUrl, scope: 'global', autoInstallDeps: false });
+          if (input) input.value = '';
+          await refreshState();
+          setBanner('已安装 ' + res.name + (res.shortSha ? ' (' + res.shortSha + ')' : '') + (res.depsWarning ? '，' + res.depsWarning : ''), res.depsWarning ? 'warning' : 'success');
+        }, '正在拉取并校验 ' + repoUrl + '...');
+      });
+
+      root.querySelector('.pop-body').addEventListener('change', (e) => {
+        if (e.target?.dataset?.role === 'confirm-unmanaged') {
+          st.unmanagedConfirmed = Boolean(e.target.checked);
+          const btn = root.querySelector('[data-act="do-uninstall"]');
+          if (btn) btn.disabled = !st.unmanagedConfirmed;
+        }
+      });
+
+      root.querySelector('.pop-body').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-act]');
+        if (!btn) return;
+        const act = btn.dataset.act;
+        const id = btn.dataset.id;
+
+        if (act === 'cancel-inline') {
+          st.convertId = null;
+          st.uninstallId = null;
+          st.unmanagedConfirmed = false;
+          renderPopover();
+          return;
+        }
+        if (act === 'toggle-convert') {
+          st.uninstallId = null;
+          st.convertId = st.convertId === id ? null : id;
+          renderPopover();
+          root.querySelector('[data-role="convert-repo"]')?.focus();
+          return;
+        }
+        if (act === 'toggle-uninstall') {
+          st.convertId = null;
+          st.unmanagedConfirmed = false;
+          st.uninstallId = st.uninstallId === id ? null : id;
+          renderPopover();
+          return;
+        }
+        if (act === 'open-dir') {
+          void api('/api/open-dir', 'POST', { pluginId: id }).catch((err) => setBanner(err.message, 'error'));
+          return;
+        }
+        if (act === 'check') {
+          void runAction(async () => {
+            const res = await api('/api/check-update', 'POST', { pluginId: id });
+            await refreshState();
+            setBanner(res.message, res.updateAvailable ? 'info' : 'success');
+          }, '正在检查更新...');
+          return;
+        }
+        if (act === 'update') {
+          void runAction(async () => {
+            const res = await api('/api/update', 'POST', { pluginId: id, autoInstallDeps: true });
+            await refreshState();
+            setBanner(res.message, res.pendingRestart ? 'warning' : 'success');
+          }, '正在更新...');
+          return;
+        }
+        if (act === 'do-convert') {
+          const repoInput = root.querySelector('[data-role="convert-repo"]');
+          const refInput = root.querySelector('[data-role="convert-ref"]');
+          const repoUrl = repoInput ? repoInput.value.trim() : '';
+          if (!repoUrl) {
+            repoInput?.focus();
+            return;
+          }
+          const ref = refInput ? refInput.value.trim() : '';
+          st.convertId = null;
+          void runAction(async () => {
+            const res = await api('/api/convert', 'POST', { pluginId: id, repoUrl, ref, autoInstallDeps: false });
+            await refreshState();
+            setBanner(res.message + (res.depsWarning ? '，' + res.depsWarning : ''), res.pendingRestart || res.depsWarning ? 'warning' : 'success');
+          }, '正在转为 GitHub 仓库版...');
+          return;
+        }
+        if (act === 'do-uninstall') {
+          const plugin = st.plugins.find((p) => p.id === id);
+          const isUnmanaged = plugin?.sourceType === 'unmanaged';
+          if (isUnmanaged && !st.unmanagedConfirmed) return;
+          st.uninstallId = null;
+          st.unmanagedConfirmed = false;
+          void runAction(async () => {
+            const res = await api('/api/uninstall', 'POST', { pluginId: id, confirmUnmanaged: isUnmanaged });
+            await refreshState();
+            setBanner(res.message, 'success');
+          }, '正在卸载...');
+        }
+      });
+    };
+
+    if (isNew || !root.querySelector('.popover') || !root.querySelector('#pop-install-form')) {
+      mountShell();
     }
 
-    positionPill();
+    renderPill();
+    // Never blow away focused inputs while popover is open; only re-render body when closed or idle.
+    if (!st.open) {
+      renderPopover();
+    } else if (!root.activeElement) {
+      renderPopover();
+    }
 
     if (isNew) {
       document.addEventListener('click', (e) => {
         const h = document.getElementById(ID);
-        if (!h || h.dataset.open !== '1') return;
+        if (!h || !h.__state?.open) return;
         const path = e.composedPath ? e.composedPath() : [];
         if (path.includes(h)) return;
-        h.dataset.open = '0';
+        h.__state.open = false;
+        h.shadowRoot?.querySelector('.pill')?.classList.remove('active');
         const p = h.shadowRoot?.querySelector('.popover');
-        const b = h.shadowRoot?.querySelector('.pill');
         if (p) p.hidden = true;
-        if (b) b.classList.remove('active');
       });
       document.addEventListener('keydown', (e) => {
         if (e.key !== 'Escape') return;
         const h = document.getElementById(ID);
-        if (!h || h.dataset.open !== '1') return;
-        h.dataset.open = '0';
+        if (!h || !h.__state?.open) return;
+        h.__state.open = false;
+        h.shadowRoot?.querySelector('.pill')?.classList.remove('active');
         const p = h.shadowRoot?.querySelector('.popover');
-        const b = h.shadowRoot?.querySelector('.pill');
         if (p) p.hidden = true;
-        if (b) b.classList.remove('active');
       });
     }
 
@@ -362,7 +818,6 @@ function buildMountExpression(payload) {
     if (!window.__agypullTopbarResizeBound) {
       window.__agypullTopbarResizeBound = true;
       window.addEventListener('resize', () => window.__agypullPositionPill?.());
-      // Keep anchored cleanly beside usage-monitor even as its live numbers change width.
       const timer = setInterval(() => {
         if (!document.getElementById(ID)) {
           clearInterval(timer);
@@ -388,7 +843,7 @@ function buildUnmountExpression() {
 let syncTimer = null;
 let cachedSummary = { total: 0, updates: 0, pendingRestart: 0, plugins: [] };
 
-export async function syncTopbarNow({ enabled, summary } = {}) {
+export async function syncTopbarNow({ enabled, summary, dispatchFn } = {}) {
   if (summary) cachedSummary = summary;
 
   const found = discoverDevToolsPort();
@@ -405,7 +860,14 @@ export async function syncTopbarNow({ enabled, summary } = {}) {
     return { ok: false, available: true, error: '未找到可用的主窗口页面。' };
   }
 
-  const expr = enabled ? buildMountExpression(cachedSummary) : buildUnmountExpression();
+  let expr;
+  if (enabled) {
+    const bridge = await ensureBridgeServer(dispatchFn);
+    expr = buildMountExpression(cachedSummary, bridge);
+  } else {
+    expr = buildUnmountExpression();
+  }
+
   let successCount = 0;
   for (const target of targets) {
     try {
@@ -423,12 +885,13 @@ export async function syncTopbarNow({ enabled, summary } = {}) {
   };
 }
 
-export function startTopbarLoop(getSummaryFn) {
+export function startTopbarLoop(getSummaryFn, dispatchFn) {
   stopTopbarLoop();
+  if (dispatchFn) bridgeDispatchFn = dispatchFn;
   const run = async () => {
     try {
       const summary = await getSummaryFn();
-      await syncTopbarNow({ enabled: true, summary });
+      await syncTopbarNow({ enabled: true, summary, dispatchFn: bridgeDispatchFn });
     } catch {
       // ignore transient errors
     }

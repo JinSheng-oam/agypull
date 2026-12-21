@@ -76,7 +76,7 @@ async function refreshTopbarIfEnabled() {
   const st = readState();
   if (!st.showTopbar) return;
   try {
-    await syncTopbarNow({ enabled: true, summary: await getPluginSummary() });
+    await syncTopbarNow({ enabled: true, summary: await getPluginSummary(), dispatchFn: dispatchApi });
   } catch {
     // non-fatal
   }
@@ -140,8 +140,8 @@ async function dispatchApi(pathname, method, body, req) {
       st.showTopbar = enabled;
       writeState(st);
       if (enabled) {
-        const res = await syncTopbarNow({ enabled: true, summary: await getPluginSummary() });
-        startTopbarLoop(getPluginSummary);
+        const res = await syncTopbarNow({ enabled: true, summary: await getPluginSummary(), dispatchFn: dispatchApi });
+        startTopbarLoop(getPluginSummary, dispatchApi);
         return jsonPayload({
           ok: true,
           showTopbar: true,
@@ -291,7 +291,7 @@ async function startWithSidecarSdk() {
 
   app.run();
   if (readState().showTopbar) {
-    startTopbarLoop(getPluginSummary);
+    startTopbarLoop(getPluginSummary, dispatchApi);
   }
 }
 
