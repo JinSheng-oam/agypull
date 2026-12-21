@@ -125,6 +125,8 @@ export function readState(dataDir) {
     return {
       projectRoot: '',
       showTopbar: false,
+      topbarMode: 'auto-left',
+      topbarOffsetX: 0,
       autoCheckUpdates: true,
       autoUpdate: false,
       autoCheckIntervalMin: 60,
@@ -140,9 +142,21 @@ export function readState(dataDir) {
       Number.isFinite(rawInterval) && rawInterval >= 10 && rawInterval <= 1440
         ? Math.round(rawInterval)
         : 60;
+    const rawMode = String(parsed.topbarMode || 'auto-left');
+    const topbarMode =
+      rawMode === 'auto-left' || rawMode === 'auto-right' || rawMode === 'custom'
+        ? rawMode
+        : 'auto-left';
+    const rawOffsetX = Number(parsed.topbarOffsetX);
+    const topbarOffsetX =
+      Number.isFinite(rawOffsetX) && rawOffsetX >= -2000 && rawOffsetX <= 4000
+        ? Math.round(rawOffsetX)
+        : 0;
     return {
       projectRoot: typeof parsed.projectRoot === 'string' ? parsed.projectRoot : '',
       showTopbar: Boolean(parsed.showTopbar),
+      topbarMode,
+      topbarOffsetX,
       autoCheckUpdates:
         typeof parsed.autoCheckUpdates === 'boolean' ? parsed.autoCheckUpdates : true,
       autoUpdate: Boolean(parsed.autoUpdate),
@@ -158,6 +172,8 @@ export function readState(dataDir) {
     return {
       projectRoot: '',
       showTopbar: false,
+      topbarMode: 'auto-left',
+      topbarOffsetX: 0,
       autoCheckUpdates: true,
       autoUpdate: false,
       autoCheckIntervalMin: 60,

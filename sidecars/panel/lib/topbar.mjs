@@ -251,6 +251,8 @@ function buildMountExpression(payload, bridge) {
     total: Number(payload?.total ?? plugins.length),
     updates: Number(payload?.updates || 0),
     pendingRestart: Number(payload?.pendingRestart || 0),
+    topbarMode: String(payload?.topbarMode || 'auto-left'),
+    topbarOffsetX: Number(payload?.topbarOffsetX || 0),
     autoCheckUpdates: Boolean(payload?.autoCheckUpdates ?? true),
     autoUpdate: Boolean(payload?.autoUpdate),
     bridgePort: Number(bridge?.port || 0),
@@ -352,6 +354,8 @@ function buildMountExpression(payload, bridge) {
         total: payload.total,
         updates: payload.updates,
         pendingRestart: payload.pendingRestart,
+        topbarMode: payload.topbarMode,
+        topbarOffsetX: payload.topbarOffsetX,
         autoCheckUpdates: payload.autoCheckUpdates,
         autoUpdate: payload.autoUpdate,
       };
@@ -361,6 +365,8 @@ function buildMountExpression(payload, bridge) {
       host.__state.total = payload.total;
       host.__state.updates = payload.updates;
       host.__state.pendingRestart = payload.pendingRestart;
+      host.__state.topbarMode = payload.topbarMode;
+      host.__state.topbarOffsetX = payload.topbarOffsetX;
       host.__state.autoCheckUpdates = payload.autoCheckUpdates;
       host.__state.autoUpdate = payload.autoUpdate;
     }
@@ -368,33 +374,54 @@ function buildMountExpression(payload, bridge) {
     const st = host.__state;
     const root = host.shadowRoot;
 
+    const getAnchorRightEdge = () => {
+      let edge = window.innerWidth - 180;
+      const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+      if (toggleBtn) {
+        const tr = toggleBtn.getBoundingClientRect();
+        if (tr.width > 0 && tr.left > 80 && tr.top < 80) {
+          edge = Math.min(edge, tr.left - 6);
+        }
+      }
+      return edge;
+    };
+
     const positionPill = () => {
       try {
         const pill = root.querySelector('.pill');
-        const pillWidth = pill ? pill.getBoundingClientRect().width : 92;
-        let rightEdge = window.innerWidth - 180;
+        const pillWidth = pill ? pill.getBoundingClientRect().width : 84;
+        const sidebarEdge = getAnchorRightEdge();
         const um = document.getElementById(UM_ID);
-        if (um) {
-          const r = um.getBoundingClientRect();
-          if (r.width > 0 && r.left > 80 && r.top < 80) {
-            rightEdge = Math.min(rightEdge, r.left - 8);
-          }
-        }
-        const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
-        if (toggleBtn) {
-          const r = toggleBtn.getBoundingClientRect();
-          if (r.width > 0 && r.left > 80 && r.top < 80) {
-            rightEdge = Math.min(rightEdge, r.left - 8);
-          }
-        }
-        const left = Math.max(160, Math.round(rightEdge - pillWidth));
-        host.style.left = left + 'px';
-        host.style.right = 'auto';
+        let umRect = null;
         if (um) {
           const ur = um.getBoundingClientRect();
-          if (ur.height > 0 && ur.top < 80) {
-            host.style.top = Math.max(2, Math.round(ur.top + (ur.height - 26) / 2)) + 'px';
-          }
+          if (ur.width > 0 && ur.left > 80 && ur.top < 80) umRect = ur;
+        }
+
+        let left;
+        if (st.topbarMode === 'custom') {
+          left = sidebarEdge - pillWidth - Number(st.topbarOffsetX || 0);
+        } else if (st.topbarMode === 'auto-right') {
+          left = sidebarEdge - pillWidth;
+        } else {
+          const leftAnchor = umRect ? Math.min(sidebarEdge, umRect.left - 6) : sidebarEdge;
+          left = leftAnchor - pillWidth;
+        }
+
+        const maxLeft = Math.max(8, window.innerWidth - pillWidth - 8);
+        left = Math.max(120, Math.min(maxLeft, Math.round(left)));
+        host.style.left = left + 'px';
+        host.style.right = 'auto';
+
+        // Vertical align flush with usage-monitor or aux sidebar toggle button
+        const refRect = umRect || (() => {
+          const tb = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+          if (!tb) return null;
+          const r = tb.getBoundingClientRect();
+          return r.height > 0 && r.top < 80 ? r : null;
+        })();
+        if (refRect) {
+          host.style.top = Math.max(1, Math.round(refRect.top + (refRect.height - 26) / 2)) + 'px';
         }
       } catch {}
     };
@@ -457,6 +484,9 @@ function buildMountExpression(payload, bridge) {
       if (autoCheckEl) autoCheckEl.checked = Boolean(st.autoCheckUpdates);
       const autoUpdateEl = root.querySelector('#pop-auto-update');
       if (autoUpdateEl) autoUpdateEl.checked = Boolean(st.autoUpdate);
+      root.querySelectorAll('[data-pos]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.pos === st.topbarMode);
+      });
 
       const bannerEl = root.querySelector('#pop-banner');
       if (bannerEl) {
@@ -571,8 +601,15 @@ function buildMountExpression(payload, bridge) {
           ':host { position: fixed; top: 6px; z-index: 2147482900; pointer-events: auto; -webkit-app-region: no-drag; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }' +
           '* { box-sizing: border-box; }' +
           '.wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; }' +
-          '.pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid ' + c.border + '; background: ' + c.bg + '; color: ' + c.fg + '; font-size: 11.5px; line-height: 1; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,0.08); backdrop-filter: blur(8px); cursor: pointer; user-select: none; }' +
-          '.pill:hover, .pill.active { border-color: ' + c.accent + '; }' +
+          '.pill { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: ' + c.fg + '; font-size: 11.5px; line-height: 1; white-space: nowrap; cursor: grab; user-select: none; transition: background 0.12s ease, border-color 0.12s ease; }' +
+          '.pill:hover { background: ' + c.cardBg + '; border-color: ' + c.border + '; }' +
+          '.pill.active { background: ' + c.cardBg + '; border-color: ' + c.accent + '; }' +
+          '.pill.dragging { cursor: grabbing; background: ' + c.cardBg + '; border-color: ' + c.accent + '; }' +
+          '.pos-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 12px; border-bottom: 1px solid ' + c.border + '; font-size: 11px; color: ' + c.muted + '; }' +
+          '.pos-btns { display: inline-flex; align-items: center; gap: 3px; }' +
+          '.pos-btn { height: 20px; padding: 0 6px; border-radius: 4px; border: 1px solid ' + c.border + '; background: transparent; color: ' + c.muted + '; font-size: 10.5px; cursor: pointer; }' +
+          '.pos-btn.active { color: ' + c.accent + '; border-color: ' + c.accent + '; background: ' + c.accentBg + '; font-weight: 500; }' +
+          '.pos-btn:hover { color: ' + c.fg + '; }' +
           '.dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }' +
           '.name { font-weight: 600; }' +
           '.count { color: ' + c.muted + '; font-variant-numeric: tabular-nums; }' +
@@ -657,22 +694,82 @@ function buildMountExpression(payload, bridge) {
               '<label class="auto-toggle"><input id="pop-auto-check" type="checkbox" /><span>自动检测更新</span></label>' +
               '<label class="auto-toggle"><input id="pop-auto-update" type="checkbox" /><span>自动更新</span></label>' +
             '</div>' +
+            '<div class="pos-bar">' +
+              '<span>位置（可直接拖拽顶栏按钮）</span>' +
+              '<div class="pos-btns">' +
+                '<button class="pos-btn" type="button" data-pos="auto-left">靠左</button>' +
+                '<button class="pos-btn" type="button" data-pos="auto-right">靠右</button>' +
+                '<button class="pos-btn" type="button" data-pos="reset">复位</button>' +
+              '</div>' +
+            '</div>' +
             '<div id="pop-banner" class="banner" hidden></div>' +
             '<div class="pop-body"></div>' +
           '</div>' +
         '</div>';
 
-      root.querySelector('.pill').addEventListener('click', (e) => {
-        e.stopPropagation();
-        st.open = !st.open;
-        if (st.open) {
-          renderPill();
-          renderPopover();
-          void refreshState().catch(() => {});
-        } else {
-          renderPill();
-          renderPopover();
+      const pillEl = root.querySelector('.pill');
+      let dragState = null;
+      let suppressClick = false;
+      pillEl.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        dragState = {
+          startX: e.clientX,
+          startLeft: host.getBoundingClientRect().left,
+          moved: false,
+        };
+        pillEl.setPointerCapture?.(e.pointerId);
+      });
+      pillEl.addEventListener('pointermove', (e) => {
+        if (!dragState) return;
+        const dx = e.clientX - dragState.startX;
+        if (!dragState.moved && Math.abs(dx) > 4) {
+          dragState.moved = true;
+          pillEl.classList.add('dragging');
         }
+        if (dragState.moved) {
+          const pillWidth = pillEl.getBoundingClientRect().width || 84;
+          const sidebarEdge = getAnchorRightEdge();
+          const newLeft = Math.max(120, Math.min(window.innerWidth - pillWidth - 8, dragState.startLeft + dx));
+          st.topbarMode = 'custom';
+          st.topbarOffsetX = Math.round(sidebarEdge - pillWidth - newLeft);
+          positionPill();
+        }
+      });
+      const endDrag = () => {
+        if (!dragState) return;
+        const wasMoved = dragState.moved;
+        dragState = null;
+        pillEl.classList.remove('dragging');
+        if (wasMoved) {
+          suppressClick = true;
+          void api('/api/topbar-position', 'POST', {
+            topbarMode: 'custom',
+            topbarOffsetX: st.topbarOffsetX,
+          }).catch(() => {});
+          setTimeout(() => { suppressClick = false; }, 120);
+        }
+      };
+      pillEl.addEventListener('pointerup', endDrag);
+      pillEl.addEventListener('pointercancel', endDrag);
+
+      pillEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (suppressClick) return;
+        st.open = !st.open;
+        renderPill();
+        renderPopover();
+        if (st.open) void refreshState().catch(() => {});
+      });
+
+      root.querySelector('.pos-btns')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-pos]');
+        if (!btn) return;
+        const mode = btn.dataset.pos === 'reset' ? 'auto-left' : btn.dataset.pos;
+        st.topbarMode = mode;
+        st.topbarOffsetX = 0;
+        positionPill();
+        renderPopover();
+        void api('/api/topbar-position', 'POST', { topbarMode: mode, topbarOffsetX: 0 }).catch(() => {});
       });
 
       root.querySelector('#pop-close').addEventListener('click', () => {
@@ -859,15 +956,36 @@ function buildMountExpression(payload, bridge) {
     window.__agypullPositionPill = positionPill;
     if (!window.__agypullTopbarResizeBound) {
       window.__agypullTopbarResizeBound = true;
-      window.addEventListener('resize', () => window.__agypullPositionPill?.());
-      const timer = setInterval(() => {
-        if (!document.getElementById(ID)) {
-          clearInterval(timer);
-          window.__agypullTopbarResizeBound = false;
-          return;
-        }
-        window.__agypullPositionPill?.();
-      }, 1200);
+      let rafId = 0;
+      const schedulePosition = () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (!document.getElementById(ID)) {
+            window.__agypullTopbarResizeBound = false;
+            return;
+          }
+          window.__agypullPositionPill?.();
+        });
+      };
+      window.addEventListener('resize', schedulePosition);
+      if (typeof ResizeObserver === 'function') {
+        const ro = new ResizeObserver(schedulePosition);
+        ro.observe(document.documentElement);
+        window.__agypullRO = ro;
+      }
+      if (typeof MutationObserver === 'function') {
+        const mo = new MutationObserver(() => {
+          const um = document.getElementById(UM_ID);
+          if (um && window.__agypullRO && !um.__agypullObserved) {
+            um.__agypullObserved = true;
+            window.__agypullRO.observe(um);
+          }
+          schedulePosition();
+        });
+        mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+        window.__agypullMO = mo;
+      }
     }
 
     return { mounted: true };

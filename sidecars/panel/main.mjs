@@ -70,6 +70,8 @@ async function getPluginSummary() {
     total: scan.plugins.length,
     updates: scan.plugins.filter((p) => p.updateAvailable).length,
     pendingRestart: scan.plugins.filter((p) => p.pendingRestart).length,
+    topbarMode: st.topbarMode || 'auto-left',
+    topbarOffsetX: Number(st.topbarOffsetX || 0),
     autoCheckUpdates: Boolean(st.autoCheckUpdates),
     autoUpdate: Boolean(st.autoUpdate),
     autoCheckIntervalMin: st.autoCheckIntervalMin,
@@ -193,11 +195,34 @@ async function dispatchApi(pathname, method, body, req) {
         git,
         proxy: getActiveProxySummary(),
         showTopbar: Boolean(st.showTopbar),
+        topbarMode: st.topbarMode || 'auto-left',
+        topbarOffsetX: Number(st.topbarOffsetX || 0),
         autoCheckUpdates: Boolean(st.autoCheckUpdates),
         autoUpdate: Boolean(st.autoUpdate),
         autoCheckIntervalMin: st.autoCheckIntervalMin,
         lastAutoCheckAt: st.lastAutoCheckAt || '',
         ...scan,
+      });
+    }
+
+    if (pathname === '/api/topbar-position' && method === 'POST') {
+      const st = readState();
+      const rawMode = String(body?.topbarMode || st.topbarMode || 'auto-left');
+      if (rawMode === 'auto-left' || rawMode === 'auto-right' || rawMode === 'custom') {
+        st.topbarMode = rawMode;
+      }
+      if (body?.topbarOffsetX !== undefined) {
+        const offset = Number(body.topbarOffsetX);
+        if (Number.isFinite(offset)) {
+          st.topbarOffsetX = Math.max(-2000, Math.min(4000, Math.round(offset)));
+        }
+      }
+      writeState(st);
+      await refreshTopbarIfEnabled();
+      return jsonPayload({
+        ok: true,
+        topbarMode: st.topbarMode,
+        topbarOffsetX: st.topbarOffsetX,
       });
     }
 
@@ -327,6 +352,7 @@ const ROUTES = [
   { path: '/api/state', method: 'GET' },
   { path: '/api/auto-update-settings', method: 'POST' },
   { path: '/api/topbar', method: 'POST' },
+  { path: '/api/topbar-position', method: 'POST' },
   { path: '/api/project-root', method: 'POST' },
   { path: '/api/install', method: 'POST' },
   { path: '/api/check-update', method: 'POST' },
