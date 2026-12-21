@@ -67,6 +67,7 @@ async function getPluginSummary() {
     total: scan.plugins.length,
     updates: scan.plugins.filter((p) => p.updateAvailable).length,
     pendingRestart: scan.plugins.filter((p) => p.pendingRestart).length,
+    plugins: scan.plugins,
   };
 }
 
