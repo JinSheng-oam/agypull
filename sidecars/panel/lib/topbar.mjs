@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -372,32 +372,40 @@ function normalizePayload(payload, bridge) {
   };
 }
 
-function buildIncrementalSyncExpression(normalizedPayload) {
+function getWidgetAssets() {
+  const cssText = readWidgetAsset('topbar-widget.css');
+  const jsSource = readWidgetAsset('topbar-widget.js');
+  const widgetHash = createHash('sha1').update(cssText).update('\0').update(jsSource).digest('hex').slice(0, 12);
+  return { cssText, jsSource, widgetHash };
+}
+
+function buildIncrementalSyncExpression(normalizedPayload, widgetHash) {
   return `(() => {
     const host = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
-    if (!host || typeof host.__agypullSync !== 'function') return { needMount: true };
+    if (!host || typeof host.__agypullSync !== 'function' || host.dataset.widgetHash !== ${JSON.stringify(widgetHash)}) {
+      return { needMount: true };
+    }
     return host.__agypullSync(${JSON.stringify(normalizedPayload)});
   })()`;
 }
 
-function buildAliveCheckExpression() {
+function buildAliveCheckExpression(widgetHash) {
   return `(() => {
     const host = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
-    return { alive: Boolean(host && typeof host.__agypullSync === 'function') };
+    return { alive: Boolean(host && typeof host.__agypullSync === 'function' && host.dataset.widgetHash === ${JSON.stringify(widgetHash)}) };
   })()`;
 }
 
-function buildFullMountExpression(normalizedPayload) {
-  const cssText = readWidgetAsset('topbar-widget.css');
-  const jsSource = readWidgetAsset('topbar-widget.js');
+function buildFullMountExpression(normalizedPayload, assets) {
   const configJson = JSON.stringify({
     hostId: HOST_ELEMENT_ID,
     usageMonitorId: USAGE_MONITOR_CAPSULE_ID,
-    cssText,
+    widgetHash: assets.widgetHash,
+    cssText: assets.cssText,
     payload: normalizedPayload,
   });
   return `(() => {
-${jsSource}
+${assets.jsSource}
 return mountAgyPullTopbar(${configJson});
 })()`;
 }
@@ -450,12 +458,15 @@ export async function syncTopbarNow({ enabled, summary, dispatchFn, force = fals
   }
 
   const bridge = await ensureBridgeServer(dispatchFn);
+  const assets = getWidgetAssets();
   const normalized = normalizePayload(cachedSummary, bridge);
-  const fingerprint = JSON.stringify(normalized);
+  const fingerprint = JSON.stringify({ widgetHash: assets.widgetHash, normalized });
   const unchanged = !force && fingerprint === lastPayloadFingerprint;
 
   let fullMountExpr = '';
-  const incExpr = unchanged ? buildAliveCheckExpression() : buildIncrementalSyncExpression(normalized);
+  const incExpr = unchanged
+    ? buildAliveCheckExpression(assets.widgetHash)
+    : buildIncrementalSyncExpression(normalized, assets.widgetHash);
 
   let successCount = 0;
   for (const target of targets) {
@@ -470,9 +481,9 @@ export async function syncTopbarNow({ enabled, summary, dispatchFn, force = fals
         successCount++;
         continue;
       }
-      // Target not yet mounted (or reloaded) — inject full shell once
+      // Target not yet mounted (or reloaded / widget upgraded) — inject full shell once
       if (!fullMountExpr) {
-        fullMountExpr = buildFullMountExpression(normalized);
+        fullMountExpr = buildFullMountExpression(normalized, assets);
       }
       await cdpEvaluate(target.webSocketDebuggerUrl, fullMountExpr);
       successCount++;

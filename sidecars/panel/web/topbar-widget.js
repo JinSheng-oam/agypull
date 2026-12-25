@@ -97,6 +97,7 @@ function mountAgyPullTopbar(config) {
   const host = document.createElement('div');
   host.id = ID;
   host.setAttribute('aria-label', 'AgyPull');
+  if (config.widgetHash) host.dataset.widgetHash = String(config.widgetHash);
   const root = host.attachShadow({ mode: 'open' });
 
   const st = {
