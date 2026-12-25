@@ -17,6 +17,7 @@ import {
   parseGitHubInput,
 } from './github.mjs';
 import {
+  appendHistory,
   createSameDriveTempDir,
   ensureDir,
   getBackupsDir,
@@ -663,6 +664,7 @@ export async function installFromGitHub({
 
       const gitInfo = await getLocalGitInfo(targetDir);
       const now = new Date().toISOString();
+      const displayName = validation.manifest.displayName || validation.manifest.name || dirName;
       await mutateState((state) => {
         state.plugins[key] = {
           managedByAgyPull: true,
@@ -676,6 +678,19 @@ export async function installFromGitHub({
           updatedAt: now,
           lastCheckedAt: now,
         };
+        appendHistory(state, {
+          timestamp: now,
+          action: 'install',
+          trigger: 'manual',
+          status: 'success',
+          pluginId: key,
+          pluginName: displayName,
+          scope: normalizedScope,
+          repoSlug: parsed.slug,
+          toVersion: validation.manifest.version || '',
+          toSha: gitInfo.shortSha || '',
+          summary: `已安装 ${displayName}${gitInfo.shortSha ? ` (${gitInfo.shortSha})` : ''}`,
+        });
       }, dataDir);
 
       return {
@@ -683,7 +698,7 @@ export async function installFromGitHub({
         dirName,
         path: targetDir,
         scope: normalizedScope,
-        name: validation.manifest.displayName || validation.manifest.name || dirName,
+        name: displayName,
         repoSlug: parsed.slug,
         shortSha: gitInfo.shortSha || '',
         hasDependencies: validation.hasDependencies,
@@ -837,6 +852,7 @@ export async function checkAllUpdates({
 export async function updatePlugin({
   pluginId,
   autoInstallDeps = true,
+  trigger = 'manual',
   globalDir,
   projectRoot,
   dataDir,
@@ -898,20 +914,39 @@ export async function updatePlugin({
 
       if (swap.pendingRestart) {
         const stagedGit = await getLocalGitInfo(swap.stagedPath);
+        const now = new Date().toISOString();
+        const msg = '目标插件文件正在被占用，新版本已暂存，请重启 Antigravity 后生效。';
         await mutateState((state) => {
           state.pendingUpdates[plugin.id] = {
             stagedPath: swap.stagedPath,
             targetPath: plugin.path,
             scope: plugin.scope,
             dirName: plugin.dirName,
+            pluginName: plugin.displayName,
             repoSlug: plugin.repoSlug,
             repoUrl: plugin.repoUrl,
             repoWebUrl: plugin.repoWebUrl,
             ref: plugin.branch || stagedGit.branch || '',
             commitSha: stagedGit.commitSha || '',
             previousCommitSha: plugin.commitSha || '',
-            stagedAt: new Date().toISOString(),
+            previousVersion: plugin.version || '',
+            stagedAt: now,
           };
+          appendHistory(state, {
+            timestamp: now,
+            action: 'update',
+            trigger,
+            status: 'pending-restart',
+            pluginId: plugin.id,
+            pluginName: plugin.displayName,
+            scope: plugin.scope,
+            repoSlug: plugin.repoSlug,
+            fromVersion: plugin.version || '',
+            toVersion: validation.manifest.version || '',
+            fromSha: plugin.shortSha || '',
+            toSha: stagedGit.shortSha || '',
+            summary: `新版本 ${stagedGit.shortSha || ''} 已暂存，待重启生效`,
+          });
         }, dataDir);
 
         return {
@@ -920,12 +955,15 @@ export async function updatePlugin({
           pluginId: plugin.id,
           shortSha: stagedGit.shortSha || '',
           restoredConfigs,
-          message: '目标插件文件正在被占用，新版本已暂存，请重启 Antigravity 后生效。',
+          message: msg,
         };
       }
 
       const newGitInfo = await getLocalGitInfo(plugin.path);
       const now = new Date().toISOString();
+      const message = `${swap.inPlace ? '已热覆盖更新至' : '已更新至'} ${newGitInfo.shortSha || '最新版本'}${
+        restoredConfigs.length ? `（已保留 ${restoredConfigs.length} 个本地配置）` : ''
+      }`;
       await mutateState((state) => {
         const existing = state.plugins[plugin.id] || {};
         state.plugins[plugin.id] = {
@@ -942,6 +980,21 @@ export async function updatePlugin({
           lastCheckedAt: now,
         };
         delete state.pendingUpdates[plugin.id];
+        appendHistory(state, {
+          timestamp: now,
+          action: 'update',
+          trigger,
+          status: 'success',
+          pluginId: plugin.id,
+          pluginName: validation.manifest.displayName || plugin.displayName,
+          scope: plugin.scope,
+          repoSlug: plugin.repoSlug,
+          fromVersion: plugin.version || '',
+          toVersion: validation.manifest.version || '',
+          fromSha: plugin.shortSha || '',
+          toSha: newGitInfo.shortSha || '',
+          summary: message,
+        });
       }, dataDir);
 
       return {
@@ -954,10 +1007,25 @@ export async function updatePlugin({
         restoredConfigs,
         skippedFiles: swap.skippedFiles,
         backupDir: swap.backupDir,
-        message: `${swap.inPlace ? '已热覆盖更新至' : '已更新至'} ${newGitInfo.shortSha || '最新版本'}${
-          restoredConfigs.length ? `（已保留 ${restoredConfigs.length} 个本地配置）` : ''
-        }`,
+        message,
       };
+    } catch (err) {
+      await mutateState((state) => {
+        appendHistory(state, {
+          action: 'update',
+          trigger,
+          status: 'failed',
+          pluginId: plugin.id,
+          pluginName: plugin.displayName,
+          scope: plugin.scope,
+          repoSlug: plugin.repoSlug,
+          fromVersion: plugin.version || '',
+          fromSha: plugin.shortSha || '',
+          summary: '更新失败',
+          error: err?.message || '未知错误',
+        });
+      }, dataDir).catch(() => {});
+      throw err;
     } finally {
       removeDirSafe(tempRoot, { ignoreErrors: true });
     }
@@ -1049,20 +1117,38 @@ export async function convertToGitHubPlugin({
 
       if (swap.pendingRestart) {
         const stagedGit = await getLocalGitInfo(swap.stagedPath);
+        const now = new Date().toISOString();
         await mutateState((state) => {
           state.pendingUpdates[plugin.id] = {
             stagedPath: swap.stagedPath,
             targetPath: plugin.path,
             scope: plugin.scope,
             dirName: plugin.dirName,
+            pluginName: plugin.displayName,
             repoSlug: parsed.slug,
             repoUrl: parsed.url,
             repoWebUrl: parsed.webUrl,
             ref: parsed.ref || stagedGit.branch || '',
             commitSha: stagedGit.commitSha || '',
             previousCommitSha: plugin.commitSha || '',
-            stagedAt: new Date().toISOString(),
+            previousVersion: plugin.version || '',
+            stagedAt: now,
           };
+          appendHistory(state, {
+            timestamp: now,
+            action: 'convert',
+            trigger: 'manual',
+            status: 'pending-restart',
+            pluginId: plugin.id,
+            pluginName: plugin.displayName,
+            scope: plugin.scope,
+            repoSlug: parsed.slug,
+            fromVersion: plugin.version || '',
+            toVersion: validation.manifest.version || '',
+            fromSha: plugin.shortSha || '',
+            toSha: stagedGit.shortSha || '',
+            summary: `转为 ${parsed.slug} 已暂存，待重启生效`,
+          });
         }, dataDir);
 
         return {
@@ -1081,6 +1167,9 @@ export async function convertToGitHubPlugin({
 
       const gitInfo = await getLocalGitInfo(plugin.path);
       const now = new Date().toISOString();
+      const message = `${swap.inPlace ? '已热覆盖转为' : '已转为'} ${parsed.slug} (${gitInfo.shortSha || 'HEAD'})${
+        restoredConfigs.length ? `，保留了 ${restoredConfigs.length} 个本地配置` : ''
+      }`;
       await mutateState((state) => {
         const existing = state.plugins[plugin.id] || {};
         state.plugins[plugin.id] = {
@@ -1099,6 +1188,21 @@ export async function convertToGitHubPlugin({
           lastCheckedAt: now,
         };
         delete state.pendingUpdates[plugin.id];
+        appendHistory(state, {
+          timestamp: now,
+          action: 'convert',
+          trigger: 'manual',
+          status: 'success',
+          pluginId: plugin.id,
+          pluginName: validation.manifest.displayName || plugin.displayName,
+          scope: plugin.scope,
+          repoSlug: parsed.slug,
+          fromVersion: plugin.version || '',
+          toVersion: validation.manifest.version || '',
+          fromSha: plugin.shortSha || '',
+          toSha: gitInfo.shortSha || '',
+          summary: message,
+        });
       }, dataDir);
 
       return {
@@ -1113,10 +1217,25 @@ export async function convertToGitHubPlugin({
         backupDir: swap.backupDir,
         depsInstalled,
         depsWarning,
-        message: `${swap.inPlace ? '已热覆盖转为' : '已转为'} ${parsed.slug} (${gitInfo.shortSha || 'HEAD'})${
-          restoredConfigs.length ? `，保留了 ${restoredConfigs.length} 个本地配置` : ''
-        }`,
+        message,
       };
+    } catch (err) {
+      await mutateState((state) => {
+        appendHistory(state, {
+          action: 'convert',
+          trigger: 'manual',
+          status: 'failed',
+          pluginId: plugin.id,
+          pluginName: plugin.displayName,
+          scope: plugin.scope,
+          repoSlug: parsed.slug,
+          fromVersion: plugin.version || '',
+          fromSha: plugin.shortSha || '',
+          summary: `转为 ${parsed.slug} 失败`,
+          error: err?.message || '未知错误',
+        });
+      }, dataDir).catch(() => {});
+      throw err;
     } finally {
       removeDirSafe(tempRoot, { ignoreErrors: true });
     }
@@ -1192,6 +1311,12 @@ export async function applyPendingUpdates({ globalDir, projectRoot, dataDir } = 
 
         const gitInfo = await getLocalGitInfo(targetPath);
         const now = new Date().toISOString();
+        const postValidation = validatePluginDir(targetPath);
+        const pluginName =
+          postValidation.manifest?.displayName ||
+          postValidation.manifest?.name ||
+          pending.pluginName ||
+          dirName;
         await mutateState((state) => {
           const existing = state.plugins[pluginId] || {};
           const commitSha = gitInfo.commitSha || pending.commitSha || existing.commitSha || '';
@@ -1209,10 +1334,40 @@ export async function applyPendingUpdates({ globalDir, projectRoot, dataDir } = 
             lastCheckedAt: now,
           };
           delete state.pendingUpdates[pluginId];
+          appendHistory(state, {
+            timestamp: now,
+            action: 'apply-pending',
+            trigger: 'startup',
+            status: 'success',
+            pluginId,
+            pluginName,
+            scope: pending.scope === 'project' ? 'project' : 'global',
+            repoSlug: pending.repoSlug || gitInfo.github?.slug || existing.repoSlug || '',
+            fromVersion: pending.previousVersion || '',
+            toVersion: postValidation.manifest?.version || '',
+            fromSha: (pending.previousCommitSha || '').slice(0, 7),
+            toSha: commitSha.slice(0, 7),
+            summary: `重启后已生效至 ${commitSha.slice(0, 7) || '最新版本'}`,
+          });
         }, dataDir);
 
         applied.push(pluginId);
       } catch (err) {
+        await mutateState((state) => {
+          appendHistory(state, {
+            action: 'apply-pending',
+            trigger: 'startup',
+            status: 'failed',
+            pluginId,
+            pluginName: pending.pluginName || dirName,
+            scope: pending.scope === 'project' ? 'project' : 'global',
+            repoSlug: pending.repoSlug || '',
+            fromSha: (pending.previousCommitSha || '').slice(0, 7),
+            toSha: (pending.commitSha || '').slice(0, 7),
+            summary: '重启后应用暂存更新失败',
+            error: err?.message || String(err),
+          });
+        }, dataDir).catch(() => {});
         remaining.push({ pluginId, error: err?.message || String(err) });
       } finally {
         removeDirSafe(tempRoot, { ignoreErrors: true });
@@ -1265,6 +1420,18 @@ export async function uninstallPlugin({
     await mutateState((state) => {
       delete state.plugins[plugin.id];
       delete state.pendingUpdates[plugin.id];
+      appendHistory(state, {
+        action: 'uninstall',
+        trigger: 'manual',
+        status: 'success',
+        pluginId: plugin.id,
+        pluginName: plugin.displayName,
+        scope: plugin.scope,
+        repoSlug: plugin.repoSlug || '',
+        fromVersion: plugin.version || '',
+        fromSha: plugin.shortSha || '',
+        summary: `已卸载 ${plugin.displayName}`,
+      });
     }, dataDir);
 
     return {

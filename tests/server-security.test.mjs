@@ -10,6 +10,11 @@ import {
   stopBridgeServer,
   verifyBridgeToken,
 } from '../sidecars/panel/lib/topbar.mjs';
+import {
+  appendHistory,
+  readState,
+  writeState,
+} from '../sidecars/panel/lib/paths.mjs';
 import { dispatchApi, isAllowedRequest } from '../sidecars/panel/main.mjs';
 
 test('isAllowedRequest enforces loopback Host and trusted Origins', () => {
@@ -141,5 +146,39 @@ test('bridge server enforces token, CORS origin, and body limits', async () => {
     assert.equal(oversized.status, 413);
   } finally {
     stopBridgeServer();
+  }
+});
+
+test('history API lists, caps at 100 entries, and clears history', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'agypull-hist-api-'));
+  const dataDir = join(temp, 'data');
+  try {
+    const st = readState(dataDir);
+    for (let i = 0; i < 105; i++) {
+      appendHistory(st, {
+        action: 'update',
+        trigger: i % 2 === 0 ? 'auto' : 'manual',
+        status: 'success',
+        pluginId: `global:p${i}`,
+        pluginName: `Plugin ${i}`,
+        fromSha: 'aaaaaaa',
+        toSha: 'bbbbbbb',
+      });
+    }
+    writeState(st, dataDir);
+
+    const getRes = await dispatchApi('/api/history', 'GET', {}, null, { dataDir });
+    const getBody = JSON.parse(getRes.body);
+    assert.equal(getBody.ok, true);
+    assert.equal(getBody.history.length, 100);
+    assert.equal(getBody.history[0].pluginName, 'Plugin 104');
+
+    const clearRes = await dispatchApi('/api/history/clear', 'POST', {}, null, { dataDir });
+    const clearBody = JSON.parse(clearRes.body);
+    assert.equal(clearBody.ok, true);
+    assert.equal(clearBody.history.length, 0);
+    assert.equal(readState(dataDir).history.length, 0);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
 });

@@ -323,6 +323,7 @@ export function stopBridgeServer() {
 
 function normalizePayload(payload, bridge) {
   const plugins = Array.isArray(payload?.plugins) ? payload.plugins : [];
+  const history = Array.isArray(payload?.history) ? payload.history : [];
   return {
     total: Number(payload?.total ?? plugins.length),
     updates: Number(payload?.updates || 0),
@@ -331,6 +332,7 @@ function normalizePayload(payload, bridge) {
     topbarOffsetX: Number(payload?.topbarOffsetX || 0),
     autoCheckUpdates: Boolean(payload?.autoCheckUpdates ?? true),
     autoUpdate: Boolean(payload?.autoUpdate),
+    autoCheckIntervalMin: Number(payload?.autoCheckIntervalMin || 60),
     bridgePort: Number(bridge?.port || 0),
     bridgeToken: String(bridge?.token || ''),
     plugins: plugins.slice(0, MAX_POPOVER_PLUGINS).map((p) => ({
@@ -349,6 +351,23 @@ function normalizePayload(payload, bridge) {
       isSelf: Boolean(p.isSelf),
       updateAvailable: Boolean(p.updateAvailable),
       pendingRestart: Boolean(p.pendingRestart),
+    })),
+    history: history.slice(0, 50).map((h) => ({
+      id: String(h.id || ''),
+      timestamp: String(h.timestamp || ''),
+      action: String(h.action || ''),
+      trigger: String(h.trigger || 'manual'),
+      status: String(h.status || 'success'),
+      pluginId: String(h.pluginId || ''),
+      pluginName: String(h.pluginName || ''),
+      scope: h.scope === 'project' ? 'project' : 'global',
+      repoSlug: String(h.repoSlug || ''),
+      fromVersion: String(h.fromVersion || ''),
+      toVersion: String(h.toVersion || ''),
+      fromSha: String(h.fromSha || ''),
+      toSha: String(h.toSha || ''),
+      summary: String(h.summary || ''),
+      error: String(h.error || ''),
     })),
   };
 }

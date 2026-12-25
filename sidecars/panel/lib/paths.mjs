@@ -12,6 +12,7 @@ export const PROJECT_PLUGIN_SUBDIRS = [
 ];
 
 const SAFE_DIR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const MAX_HISTORY_ENTRIES = 100;
 
 export function getGeminiBaseDir() {
   const fromEnv = String(process.env.ANTIGRAVITY_GEMINI_DIR || '').trim();
@@ -119,21 +120,67 @@ export function getStateFilePath(dataDir) {
   return join(ensureDir(getDataDir(dataDir)), 'state.json');
 }
 
+function createDefaultState() {
+  return {
+    projectRoot: '',
+    showTopbar: false,
+    topbarMode: 'auto-left',
+    topbarOffsetX: 0,
+    autoCheckUpdates: true,
+    autoUpdate: false,
+    autoCheckIntervalMin: 60,
+    lastAutoCheckAt: '',
+    plugins: {},
+    pendingUpdates: {},
+    history: [],
+  };
+}
+
+function normalizeHistoryEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const action = String(entry.action || '').trim();
+  if (!action) return null;
+  return {
+    id:
+      typeof entry.id === 'string' && entry.id
+        ? entry.id
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    timestamp:
+      typeof entry.timestamp === 'string' && entry.timestamp
+        ? entry.timestamp
+        : new Date().toISOString(),
+    action,
+    trigger:
+      entry.trigger === 'auto' || entry.trigger === 'startup' ? entry.trigger : 'manual',
+    status:
+      entry.status === 'pending-restart' || entry.status === 'failed'
+        ? entry.status
+        : 'success',
+    pluginId: String(entry.pluginId || ''),
+    pluginName: String(entry.pluginName || ''),
+    scope: entry.scope === 'project' ? 'project' : 'global',
+    repoSlug: String(entry.repoSlug || ''),
+    fromVersion: String(entry.fromVersion || ''),
+    toVersion: String(entry.toVersion || ''),
+    fromSha: String(entry.fromSha || '').slice(0, 7),
+    toSha: String(entry.toSha || '').slice(0, 7),
+    summary: String(entry.summary || ''),
+    error: String(entry.error || '').slice(0, 300),
+  };
+}
+
+export function appendHistory(state, entry) {
+  const normalized = normalizeHistoryEntry(entry);
+  if (!normalized) return state;
+  const list = Array.isArray(state.history) ? state.history : [];
+  state.history = [normalized, ...list].slice(0, MAX_HISTORY_ENTRIES);
+  return state;
+}
+
 export function readState(dataDir) {
   const filePath = getStateFilePath(dataDir);
   if (!existsSync(filePath)) {
-    return {
-      projectRoot: '',
-      showTopbar: false,
-      topbarMode: 'auto-left',
-      topbarOffsetX: 0,
-      autoCheckUpdates: true,
-      autoUpdate: false,
-      autoCheckIntervalMin: 60,
-      lastAutoCheckAt: '',
-      plugins: {},
-      pendingUpdates: {},
-    };
+    return createDefaultState();
   }
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
@@ -152,6 +199,11 @@ export function readState(dataDir) {
       Number.isFinite(rawOffsetX) && rawOffsetX >= -2000 && rawOffsetX <= 4000
         ? Math.round(rawOffsetX)
         : 0;
+    const rawHistory = Array.isArray(parsed.history) ? parsed.history : [];
+    const history = rawHistory
+      .map(normalizeHistoryEntry)
+      .filter(Boolean)
+      .slice(0, MAX_HISTORY_ENTRIES);
     return {
       projectRoot: typeof parsed.projectRoot === 'string' ? parsed.projectRoot : '',
       showTopbar: Boolean(parsed.showTopbar),
@@ -167,20 +219,10 @@ export function readState(dataDir) {
         parsed.pendingUpdates && typeof parsed.pendingUpdates === 'object'
           ? parsed.pendingUpdates
           : {},
+      history,
     };
   } catch {
-    return {
-      projectRoot: '',
-      showTopbar: false,
-      topbarMode: 'auto-left',
-      topbarOffsetX: 0,
-      autoCheckUpdates: true,
-      autoUpdate: false,
-      autoCheckIntervalMin: 60,
-      lastAutoCheckAt: '',
-      plugins: {},
-      pendingUpdates: {},
-    };
+    return createDefaultState();
   }
 }
 

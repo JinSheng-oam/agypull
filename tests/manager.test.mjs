@@ -127,6 +127,19 @@ test('install, check update, update preserving local configs, rollback on bad pl
     const uninst = await uninstallPlugin({ pluginId, globalDir, dataDir });
     assert.equal(uninst.ok, true);
     assert.equal(existsSync(installed.path), false);
+
+    // Verify history recorded install, failed update, successful update, and uninstall (newest first)
+    const stAfter = readState(dataDir);
+    assert.equal(stAfter.history.length, 4);
+    assert.equal(stAfter.history[0].action, 'uninstall');
+    assert.equal(stAfter.history[1].action, 'update');
+    assert.equal(stAfter.history[1].status, 'success');
+    assert.equal(stAfter.history[1].fromSha, shaV1.slice(0, 7));
+    assert.equal(stAfter.history[1].toSha, shaV2.slice(0, 7));
+    assert.equal(stAfter.history[2].action, 'update');
+    assert.equal(stAfter.history[2].status, 'failed');
+    assert.equal(stAfter.history[3].action, 'install');
+    assert.equal(stAfter.history[3].status, 'success');
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

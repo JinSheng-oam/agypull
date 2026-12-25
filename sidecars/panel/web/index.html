@@ -11,28 +11,35 @@
   <div id="app" class="app-shell">
     <header class="top-bar">
       <form id="install-form" class="install-row" autocomplete="off">
-        <input
-          id="repo-input"
-          class="input repo-input"
-          type="text"
-          placeholder="owner/repo 或 GitHub URL"
-          aria-label="GitHub 仓库地址"
-          spellcheck="false"
-        />
+        <div class="input-wrap">
+          <svg class="input-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.5v8"/>
+            <path d="M4.8 7.5 8 10.7l3.2-3.2"/>
+            <path d="M3 13h10"/>
+          </svg>
+          <input
+            id="repo-input"
+            class="input repo-input"
+            type="text"
+            placeholder="owner/repo 或 GitHub URL"
+            aria-label="GitHub 仓库地址"
+            spellcheck="false"
+          />
+        </div>
         <button id="install-btn" class="btn btn-primary" type="submit">安装</button>
         <button
           id="options-toggle"
           class="btn btn-icon"
           type="button"
-          title="安装选项"
+          title="安装与更新选项"
           aria-expanded="false"
           aria-controls="install-options"
         >
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5">
-            <path d="M2 4h12M2 8h12M2 12h12"/>
-            <circle cx="5" cy="4" r="1.4" fill="var(--surface-bg)"/>
-            <circle cx="11" cy="8" r="1.4" fill="var(--surface-bg)"/>
-            <circle cx="6.5" cy="12" r="1.4" fill="var(--surface-bg)"/>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/>
+            <circle cx="5.5" cy="4.2" r="1.4" fill="var(--surface-bg)"/>
+            <circle cx="10.5" cy="8" r="1.4" fill="var(--surface-bg)"/>
+            <circle cx="6.8" cy="11.8" r="1.4" fill="var(--surface-bg)"/>
           </svg>
         </button>
         <button
@@ -52,19 +59,20 @@
       <div id="install-options" class="options-drawer" hidden>
         <div class="options-grid">
           <div class="field">
-            <label for="scope-select">安装位置</label>
-            <select id="scope-select" class="input select">
-              <option value="global">全局</option>
-              <option value="project">当前项目</option>
-            </select>
+            <span class="field-label">安装位置</span>
+            <div id="scope-segment" class="segmented" role="radiogroup" aria-label="安装位置">
+              <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-scope="global">全局</button>
+              <button class="seg-btn" type="button" role="radio" aria-checked="false" data-scope="project">当前项目</button>
+            </div>
           </div>
           <div class="field">
-            <label for="ref-input">分支 / Tag</label>
+            <label class="field-label" for="ref-input">分支 / Tag</label>
             <input id="ref-input" class="input" type="text" placeholder="默认主分支" spellcheck="false" />
           </div>
         </div>
+
         <div id="project-root-row" class="field" hidden>
-          <label for="project-root-input">项目根目录</label>
+          <label class="field-label" for="project-root-input">项目根目录</label>
           <div class="inline-row">
             <input
               id="project-root-input"
@@ -76,26 +84,64 @@
             <button id="save-project-btn" class="btn btn-secondary" type="button">应用</button>
           </div>
         </div>
-        <label class="checkbox-row">
-          <input id="auto-deps-checkbox" type="checkbox" />
-          <span>检测到 package.json 时自动安装依赖</span>
+
+        <div class="drawer-divider"></div>
+
+        <label class="toggle-row">
+          <span>检测到 package.json 自动安装依赖</span>
+          <input id="auto-deps-checkbox" type="checkbox" class="switch-input" />
+          <span class="switch-track" aria-hidden="true"></span>
         </label>
-        <div class="options-grid">
-          <label class="checkbox-row">
-            <input id="auto-check-checkbox" type="checkbox" />
+
+        <div class="auto-setting-row">
+          <label class="toggle-row compact">
             <span>自动检测更新</span>
+            <input id="auto-check-checkbox" type="checkbox" class="switch-input" />
+            <span class="switch-track" aria-hidden="true"></span>
           </label>
-          <select id="auto-interval-select" class="input select" aria-label="检测间隔">
-            <option value="10">每 10 分钟</option>
-            <option value="30">每 30 分钟</option>
-            <option value="60">每 1 小时</option>
-            <option value="360">每 6 小时</option>
-            <option value="1440">每 24 小时</option>
-          </select>
+          <div id="interval-select" class="custom-select" data-value="60">
+            <button
+              id="interval-select-trigger"
+              class="custom-select-trigger"
+              type="button"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-label="检测间隔"
+            >
+              <span id="interval-select-label">每 1 小时</span>
+              <svg class="chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4.5 6.5 8 10l3.5-3.5"/>
+              </svg>
+            </button>
+            <div id="interval-select-menu" class="custom-select-menu" role="listbox" hidden>
+              <button class="custom-select-option" type="button" role="option" data-value="10">
+                <span>每 10 分钟</span>
+                <svg class="check-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>
+              </button>
+              <button class="custom-select-option" type="button" role="option" data-value="30">
+                <span>每 30 分钟</span>
+                <svg class="check-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>
+              </button>
+              <button class="custom-select-option active" type="button" role="option" aria-selected="true" data-value="60">
+                <span>每 1 小时</span>
+                <svg class="check-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>
+              </button>
+              <button class="custom-select-option" type="button" role="option" data-value="360">
+                <span>每 6 小时</span>
+                <svg class="check-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>
+              </button>
+              <button class="custom-select-option" type="button" role="option" data-value="1440">
+                <span>每 24 小时</span>
+                <svg class="check-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>
+              </button>
+            </div>
+          </div>
         </div>
-        <label class="checkbox-row">
-          <input id="auto-update-checkbox" type="checkbox" />
-          <span>发现新版本后自动更新</span>
+
+        <label class="toggle-row">
+          <span>发现新版本自动更新</span>
+          <input id="auto-update-checkbox" type="checkbox" class="switch-input" />
+          <span class="switch-track" aria-hidden="true"></span>
         </label>
       </div>
 
@@ -104,26 +150,56 @@
 
     <main class="content">
       <div class="list-header">
-        <span id="summary-text" class="summary-text">正在扫描插件...</span>
+        <div id="view-tabs" class="segmented view-tabs" role="tablist" aria-label="视图切换">
+          <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-tab="plugins">
+            <span>插件</span>
+            <span id="tab-plugins-count" class="tab-badge">0</span>
+          </button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="history">
+            <span>记录</span>
+            <span id="tab-history-count" class="tab-badge" hidden>0</span>
+          </button>
+        </div>
         <div class="list-header-right">
           <span id="git-badge" class="meta-pill" hidden></span>
-          <label class="switch-label" title="在 Antigravity 顶栏显示 AgyPull 状态">
+          <label class="switch-label" title="在 Antigravity 顶栏显示 AgyPull 快捷入口">
             <span>顶栏</span>
             <input id="topbar-toggle" type="checkbox" class="switch-input" />
             <span class="switch-track" aria-hidden="true"></span>
           </label>
         </div>
       </div>
-      <div id="plugin-list" class="plugin-list"></div>
+
+      <div id="plugins-view" class="view-pane">
+        <div id="summary-line" class="summary-line" hidden></div>
+        <div id="plugin-list" class="plugin-list">
+          <div class="empty-state">正在扫描插件...</div>
+        </div>
+      </div>
+
+      <div id="history-view" class="view-pane" hidden>
+        <div class="history-toolbar">
+          <div id="history-filters" class="filter-pills" role="group" aria-label="记录筛选">
+            <button class="filter-pill active" type="button" data-filter="all">全部</button>
+            <button class="filter-pill" type="button" data-filter="update">更新</button>
+            <button class="filter-pill" type="button" data-filter="install">安装</button>
+            <button class="filter-pill" type="button" data-filter="failed">失败</button>
+          </div>
+          <button id="clear-history-btn" class="btn-ghost-xs" type="button" title="清空历史记录" hidden>清空</button>
+        </div>
+        <div id="history-plugin-chip" class="active-filter-chip" hidden></div>
+        <div id="history-list" class="history-list"></div>
+      </div>
     </main>
 
     <div id="confirm-modal" class="modal-backdrop" hidden>
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
         <h2 id="confirm-title" class="modal-title">确认卸载</h2>
         <p id="confirm-message" class="modal-message"></p>
-        <label id="unmanaged-confirm-row" class="checkbox-row modal-check" hidden>
-          <input id="unmanaged-confirm-check" type="checkbox" />
+        <label id="unmanaged-confirm-row" class="toggle-row danger-row" hidden>
           <span>我已确认删除该本地/未托管目录</span>
+          <input id="unmanaged-confirm-check" type="checkbox" class="switch-input" />
+          <span class="switch-track danger" aria-hidden="true"></span>
         </label>
         <div class="modal-actions">
           <button id="confirm-cancel-btn" class="btn btn-secondary" type="button">取消</button>
@@ -137,7 +213,7 @@
         <h2 id="convert-title" class="modal-title">转为 GitHub 仓库版</h2>
         <p id="convert-message" class="modal-message"></p>
         <div class="field">
-          <label for="convert-repo-input">GitHub 仓库地址</label>
+          <label class="field-label" for="convert-repo-input">GitHub 仓库地址</label>
           <input
             id="convert-repo-input"
             class="input"
@@ -148,12 +224,13 @@
           />
         </div>
         <div class="field">
-          <label for="convert-ref-input">分支 / Tag（可选）</label>
+          <label class="field-label" for="convert-ref-input">分支 / Tag（可选）</label>
           <input id="convert-ref-input" class="input" type="text" placeholder="默认主分支" spellcheck="false" />
         </div>
-        <label class="checkbox-row">
-          <input id="convert-deps-checkbox" type="checkbox" />
-          <span>检测到 package.json 时自动安装依赖</span>
+        <label class="toggle-row">
+          <span>检测到 package.json 自动安装依赖</span>
+          <input id="convert-deps-checkbox" type="checkbox" class="switch-input" />
+          <span class="switch-track" aria-hidden="true"></span>
         </label>
         <div class="modal-actions">
           <button id="convert-cancel-btn" class="btn btn-secondary" type="button">取消</button>

@@ -83,6 +83,7 @@ async function getPluginSummary() {
     autoCheckIntervalMin: st.autoCheckIntervalMin,
     lastAutoCheckAt: st.lastAutoCheckAt || '',
     plugins: scan.plugins,
+    history: Array.isArray(st.history) ? st.history.slice(0, 50) : [],
   };
 }
 
@@ -105,7 +106,7 @@ async function runAutoUpdateCycle() {
       const toUpdate = (checkRes.results || []).filter((r) => r.ok && r.updateAvailable && r.pluginId);
       for (const item of toUpdate) {
         try {
-          await updatePlugin({ pluginId: item.pluginId, autoInstallDeps: true });
+          await updatePlugin({ pluginId: item.pluginId, autoInstallDeps: true, trigger: 'auto' });
         } catch {
           // keep other plugins updating; errors stay visible on manual check
         }
@@ -207,8 +208,25 @@ export async function dispatchApi(pathname, method, body, req, { dataDir } = {})
         autoUpdate: Boolean(st.autoUpdate),
         autoCheckIntervalMin: st.autoCheckIntervalMin,
         lastAutoCheckAt: st.lastAutoCheckAt || '',
+        history: Array.isArray(st.history) ? st.history : [],
         ...scan,
       });
+    }
+
+    if (pathname === '/api/history' && method === 'GET') {
+      const st = readState(dataDir);
+      return jsonPayload({
+        ok: true,
+        history: Array.isArray(st.history) ? st.history : [],
+      });
+    }
+
+    if (pathname === '/api/history/clear' && method === 'POST') {
+      await mutateState((cur) => {
+        cur.history = [];
+      }, dataDir);
+      await refreshTopbarIfEnabled();
+      return jsonPayload({ ok: true, history: [] });
     }
 
     if (pathname === '/api/topbar-position' && method === 'POST') {
@@ -374,6 +392,8 @@ export async function dispatchApi(pathname, method, body, req, { dataDir } = {})
 
 const ROUTES = [
   { path: '/api/state', method: 'GET' },
+  { path: '/api/history', method: 'GET' },
+  { path: '/api/history/clear', method: 'POST' },
   { path: '/api/auto-update-settings', method: 'POST' },
   { path: '/api/topbar', method: 'POST' },
   { path: '/api/topbar-position', method: 'POST' },
