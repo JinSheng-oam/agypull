@@ -121,6 +121,7 @@ function setBusy(busy) {
   el.checkAllBtn.disabled = busy;
   const svg = el.checkAllBtn.querySelector('svg');
   if (svg) svg.classList.toggle('spin', busy);
+  renderPlugins();
 }
 
 function sourceLabel(sourceType) {
@@ -150,7 +151,7 @@ function renderPlugins() {
   }
 
   el.pluginList.innerHTML = plugins
-    .map((p) => {
+    .map((p, idx) => {
       const src = sourceLabel(p.sourceType);
       const scopeText = p.scope === 'global' ? '全局' : '项目';
       const versionPart = p.shortSha
@@ -159,8 +160,10 @@ function renderPlugins() {
           ? `v${p.version}`
           : '';
       const menuOpen = state.openMenuId === p.id;
+      const openUp = plugins.length >= 2 && idx >= plugins.length - 1;
       const canCheck = Boolean(p.repoUrl);
       const canUninstall = !p.isSelf;
+      const busyDis = state.busy ? 'disabled' : '';
 
       return `
         <article class="plugin-card ${p.updateAvailable ? 'has-update' : ''}" data-id="${escapeHtml(p.id)}">
@@ -174,7 +177,7 @@ function renderPlugins() {
             <div class="card-actions">
               ${
                 p.updateAvailable && canCheck
-                  ? `<button class="btn btn-primary btn-xs" type="button" data-action="update" data-id="${escapeHtml(p.id)}">更新</button>`
+                  ? `<button class="btn btn-primary btn-xs" type="button" data-action="update" data-id="${escapeHtml(p.id)}" ${busyDis}>更新</button>`
                   : ''
               }
               <div class="menu-wrap">
@@ -189,11 +192,11 @@ function renderPlugins() {
                 ${
                   menuOpen
                     ? `
-                    <div class="dropdown-menu">
+                    <div class="dropdown-menu${openUp ? ' open-up' : ''}">
                       ${
                         canCheck
-                          ? `<button class="dropdown-item" type="button" data-action="check" data-id="${escapeHtml(p.id)}">检查更新</button>`
-                          : `<button class="dropdown-item" type="button" data-action="convert" data-id="${escapeHtml(p.id)}" ${canUninstall ? '' : 'disabled'}>转为 GitHub 版</button>`
+                          ? `<button class="dropdown-item" type="button" data-action="check" data-id="${escapeHtml(p.id)}" ${busyDis}>检查更新</button>`
+                          : `<button class="dropdown-item" type="button" data-action="convert" data-id="${escapeHtml(p.id)}" ${canUninstall && !state.busy ? '' : 'disabled'}>转为 GitHub 版</button>`
                       }
                       <button class="dropdown-item" type="button" data-action="open-dir" data-id="${escapeHtml(p.id)}">打开目录</button>
                       ${
@@ -206,7 +209,7 @@ function renderPlugins() {
                         type="button"
                         data-action="uninstall"
                         data-id="${escapeHtml(p.id)}"
-                        ${canUninstall ? '' : 'disabled'}
+                        ${canUninstall && !state.busy ? '' : 'disabled'}
                       >卸载</button>
                     </div>
                   `
@@ -249,7 +252,14 @@ async function loadState() {
       el.autoUpdateCheckbox.checked = Boolean(data.autoUpdate);
     }
     if (el.autoIntervalSelect && data.autoCheckIntervalMin) {
-      el.autoIntervalSelect.value = String(data.autoCheckIntervalMin);
+      const val = String(data.autoCheckIntervalMin);
+      if (!Array.from(el.autoIntervalSelect.options).some((opt) => opt.value === val)) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = `每 ${val} 分钟`;
+        el.autoIntervalSelect.appendChild(opt);
+      }
+      el.autoIntervalSelect.value = val;
     }
     if (el.projectRootInput && !el.projectRootInput.value) {
       el.projectRootInput.value = state.projectRoot;
@@ -487,13 +497,9 @@ if (el.topbarToggle) {
   });
 }
 
-async function saveAutoUpdateSettings() {
+async function saveAutoUpdateSettings(payload) {
   try {
-    const res = await api('/api/auto-update-settings', 'POST', {
-      autoCheckUpdates: Boolean(el.autoCheckCheckbox?.checked),
-      autoUpdate: Boolean(el.autoUpdateCheckbox?.checked),
-      autoCheckIntervalMin: Number(el.autoIntervalSelect?.value || 60),
-    });
+    const res = await api('/api/auto-update-settings', 'POST', payload);
     if (el.autoCheckCheckbox) el.autoCheckCheckbox.checked = Boolean(res.autoCheckUpdates);
     if (el.autoUpdateCheckbox) el.autoUpdateCheckbox.checked = Boolean(res.autoUpdate);
     showBanner('已保存自动更新设置。', 'success', 2000);
@@ -502,9 +508,15 @@ async function saveAutoUpdateSettings() {
   }
 }
 
-el.autoCheckCheckbox?.addEventListener('change', saveAutoUpdateSettings);
-el.autoUpdateCheckbox?.addEventListener('change', saveAutoUpdateSettings);
-el.autoIntervalSelect?.addEventListener('change', saveAutoUpdateSettings);
+el.autoCheckCheckbox?.addEventListener('change', () => {
+  void saveAutoUpdateSettings({ autoCheckUpdates: Boolean(el.autoCheckCheckbox.checked) });
+});
+el.autoUpdateCheckbox?.addEventListener('change', () => {
+  void saveAutoUpdateSettings({ autoUpdate: Boolean(el.autoUpdateCheckbox.checked) });
+});
+el.autoIntervalSelect?.addEventListener('change', () => {
+  void saveAutoUpdateSettings({ autoCheckIntervalMin: Number(el.autoIntervalSelect.value || 60) });
+});
 
 el.optionsToggle.addEventListener('click', () => {
   const next = el.optionsDrawer.hidden;
@@ -591,5 +603,29 @@ el.convertCancelBtn.addEventListener('click', closeConvertModal);
 el.convertModal.addEventListener('click', (event) => {
   if (event.target === el.convertModal) closeConvertModal();
 });
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  if (!el.confirmModal.hidden) {
+    closeUninstallModal();
+  } else if (!el.convertModal.hidden) {
+    closeConvertModal();
+  } else if (state.openMenuId) {
+    state.openMenuId = null;
+    renderPlugins();
+  }
+});
+
+let lastSilentRefreshAt = 0;
+function refreshOnResume() {
+  if (state.busy || document.hidden) return;
+  const now = Date.now();
+  if (now - lastSilentRefreshAt < 3000) return;
+  lastSilentRefreshAt = now;
+  void loadState();
+}
+
+document.addEventListener('visibilitychange', refreshOnResume);
+window.addEventListener('focus', refreshOnResume);
 
 loadState();

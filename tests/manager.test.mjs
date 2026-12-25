@@ -1,18 +1,26 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runGit } from '../sidecars/panel/lib/github.mjs';
 import {
   applyPendingUpdates,
+  checkAllUpdates,
   checkPluginUpdate,
   convertToGitHubPlugin,
+  findNodeAndNpmCli,
   installFromGitHub,
   uninstallPlugin,
   updatePlugin,
 } from '../sidecars/panel/lib/manager.mjs';
-import { isPathStrictlyInside, makePluginKey, readState, writeState } from '../sidecars/panel/lib/paths.mjs';
+import {
+  isPathStrictlyInside,
+  makePluginKey,
+  mutateState,
+  readState,
+  writeState,
+} from '../sidecars/panel/lib/paths.mjs';
 import { scanAllPlugins } from '../sidecars/panel/lib/scanner.mjs';
 
 async function initGitRepo(dir, files) {
@@ -264,4 +272,96 @@ test('applyPendingUpdates applies staged update and clears pendingRestart flag',
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test('mutateState serializes concurrent writes without losing keys', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'agypull-state-lock-'));
+  const dataDir = join(temp, 'data');
+  try {
+    await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        mutateState((st) => {
+          st.plugins[`k${idx}`] = { commitSha: `sha-${idx}` };
+        }, dataDir)
+      )
+    );
+    const finalState = readState(dataDir);
+    assert.equal(Object.keys(finalState.plugins).length, 10);
+    for (let i = 0; i < 10; i++) {
+      assert.equal(finalState.plugins[`k${i}`].commitSha, `sha-${i}`);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('checkAllUpdates runs concurrently and rotates backups on repeated updates', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'agypull-rotate-'));
+  const globalDir = join(temp, 'global');
+  const dataDir = join(temp, 'data');
+  const repoA = join(temp, 'repo-a');
+  const repoB = join(temp, 'repo-b');
+  const repoAV2 = join(temp, 'repo-a-v2');
+
+  try {
+    mkdirSync(globalDir, { recursive: true });
+    await initGitRepo(repoA, {
+      'plugin.json': JSON.stringify({ name: 'plugin-a', version: '1.0.0' }),
+      'old-file.txt': 'legacy',
+    });
+    const shaAV2 = await initGitRepo(repoAV2, {
+      'plugin.json': JSON.stringify({ name: 'plugin-a', version: '2.0.0' }),
+    });
+    const shaB = await initGitRepo(repoB, {
+      'plugin.json': JSON.stringify({ name: 'plugin-b', version: '1.0.0' }),
+    });
+
+    const instA = await installFromGitHub({
+      repoUrl: 'octocat/plugin-a',
+      globalDir,
+      dataDir,
+      cloneFn: async (_url, dest) => runGit(['clone', '--', repoA, dest]),
+    });
+    await installFromGitHub({
+      repoUrl: 'octocat/plugin-b',
+      globalDir,
+      dataDir,
+      cloneFn: async (_url, dest) => runGit(['clone', '--', repoB, dest]),
+    });
+
+    const checkAll = await checkAllUpdates({
+      globalDir,
+      dataDir,
+      remoteHeadFn: async (url) => {
+        if (url.includes('plugin-a')) return { commitSha: shaAV2, shortSha: shaAV2.slice(0, 7) };
+        return { commitSha: shaB, shortSha: shaB.slice(0, 7) };
+      },
+    });
+    assert.equal(checkAll.checkedCount, 2);
+    assert.equal(checkAll.updatesCount, 1);
+
+    const pluginAId = makePluginKey('global', instA.path);
+    // Run 4 updates to verify backup rotation keeps at most 3 backups
+    for (let i = 0; i < 4; i++) {
+      await updatePlugin({
+        pluginId: pluginAId,
+        globalDir,
+        dataDir,
+        cloneFn: async (_url, dest) => runGit(['clone', '--', repoAV2, dest]),
+      });
+    }
+
+    const backupsDir = join(dataDir, 'backups');
+    const aBackups = readdirSync(backupsDir).filter((n) => n.startsWith('plugin-a-'));
+    assert.ok(aBackups.length <= 3, `expected <=3 backups, got ${aBackups.length}`);
+    assert.equal(existsSync(join(instA.path, 'old-file.txt')), false);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('findNodeAndNpmCli resolves node runtime info', () => {
+  const res = findNodeAndNpmCli();
+  assert.ok(typeof res.nodePath === 'string' && res.nodePath.length > 0);
+  assert.ok(typeof res.npmCli === 'string');
 });

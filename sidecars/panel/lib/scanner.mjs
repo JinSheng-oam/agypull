@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getLocalGitInfo } from './github.mjs';
 import {
   getGlobalPluginsDir,
@@ -7,6 +8,24 @@ import {
   makePluginKey,
   readState,
 } from './paths.mjs';
+
+const SELF_PLUGIN_ROOT = (() => {
+  const dir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  try {
+    return realpathSync(dir).toLowerCase();
+  } catch {
+    return dir.toLowerCase();
+  }
+})();
+
+function isSelfPluginDir(fullPath, scope, name, dirName) {
+  try {
+    if (realpathSync(fullPath).toLowerCase() === SELF_PLUGIN_ROOT) return true;
+  } catch {
+    if (resolve(fullPath).toLowerCase() === SELF_PLUGIN_ROOT) return true;
+  }
+  return scope === 'global' && (name === 'agypull' || dirName === 'agypull');
+}
 
 const MANIFEST_CANDIDATES = [
   'plugin.json',
@@ -146,7 +165,7 @@ async function scanScopeDir(baseDir, scope, state) {
     return [];
   }
 
-  const results = [];
+  const candidates = [];
   for (const entry of entries) {
     if (entry.name.startsWith('.')) continue;
     const fullPath = join(baseDir, entry.name);
@@ -159,81 +178,84 @@ async function scanScopeDir(baseDir, scope, state) {
       }
     }
     if (!isDir) continue;
-
-    const validation = validatePluginDir(fullPath);
-    const key = makePluginKey(scope, fullPath);
-    const record = state.plugins[key] || null;
-    const pending = state.pendingUpdates[key] || null;
-    const hasDotGit = existsSync(join(fullPath, '.git'));
-    const gitInfo = hasDotGit ? await getLocalGitInfo(fullPath) : null;
-
-    let sourceType = 'unmanaged';
-    let repoSlug = '';
-    let repoUrl = '';
-    let repoWebUrl = '';
-    let branch = '';
-    let commitSha = '';
-    let shortSha = '';
-
-    if (record && record.managedByAgyPull) {
-      sourceType = 'managed';
-      repoSlug = record.repoSlug || gitInfo?.github?.slug || '';
-      repoUrl = record.repoUrl || gitInfo?.github?.url || '';
-      repoWebUrl = record.repoWebUrl || gitInfo?.github?.webUrl || '';
-      branch = record.ref || gitInfo?.branch || '';
-      commitSha = gitInfo?.commitSha || record.commitSha || '';
-      shortSha = commitSha ? commitSha.slice(0, 7) : '';
-    } else if (gitInfo?.isGit && gitInfo.github) {
-      sourceType = 'git-manual';
-      repoSlug = gitInfo.github.slug;
-      repoUrl = gitInfo.github.url;
-      repoWebUrl = gitInfo.github.webUrl;
-      branch = gitInfo.branch || '';
-      commitSha = gitInfo.commitSha || '';
-      shortSha = gitInfo.shortSha || '';
-    }
-
-    const displayName =
-      validation.manifest?.displayName || validation.manifest?.name || entry.name;
-    const name = validation.manifest?.name || entry.name;
-    const isSelf = name === 'agypull' || entry.name === 'agypull';
-
-    results.push({
-      id: key,
-      dirName: entry.name,
-      path: fullPath,
-      scope,
-      name,
-      displayName,
-      version: validation.manifest?.version || '',
-      description: validation.manifest?.description || '',
-      valid: validation.valid,
-      invalidReason: validation.valid ? '' : validation.reason,
-      hasDependencies: validation.valid ? validation.hasDependencies : false,
-      dependencyCount: validation.valid ? validation.dependencyCount : 0,
-      sourceType, // 'managed' | 'git-manual' | 'unmanaged'
-      repoSlug,
-      repoUrl,
-      repoWebUrl,
-      branch,
-      commitSha,
-      shortSha,
-      isSelf,
-      installedAt: record?.installedAt || '',
-      updatedAt: record?.updatedAt || '',
-      lastCheckedAt: record?.lastCheckedAt || '',
-      latestCommitSha: record?.latestCommitSha || '',
-      latestShortSha: record?.latestCommitSha ? record.latestCommitSha.slice(0, 7) : '',
-      updateAvailable: Boolean(
-        record?.latestCommitSha && commitSha && record.latestCommitSha !== commitSha
-      ),
-      pendingRestart: Boolean(pending),
-      pendingCommitSha: pending?.commitSha || '',
-      pendingShortSha: pending?.commitSha ? pending.commitSha.slice(0, 7) : '',
-    });
+    candidates.push({ entry, fullPath });
   }
 
-  return results;
+  return Promise.all(
+    candidates.map(async ({ entry, fullPath }) => {
+      const validation = validatePluginDir(fullPath);
+      const key = makePluginKey(scope, fullPath);
+      const record = state.plugins[key] || null;
+      const pending = state.pendingUpdates[key] || null;
+      const hasDotGit = existsSync(join(fullPath, '.git'));
+      const gitInfo = hasDotGit ? await getLocalGitInfo(fullPath) : null;
+
+      let sourceType = 'unmanaged';
+      let repoSlug = '';
+      let repoUrl = '';
+      let repoWebUrl = '';
+      let branch = '';
+      let commitSha = '';
+      let shortSha = '';
+
+      if (record && record.managedByAgyPull) {
+        sourceType = 'managed';
+        repoSlug = record.repoSlug || gitInfo?.github?.slug || '';
+        repoUrl = record.repoUrl || gitInfo?.github?.url || '';
+        repoWebUrl = record.repoWebUrl || gitInfo?.github?.webUrl || '';
+        branch = record.ref || gitInfo?.branch || '';
+        commitSha = gitInfo?.commitSha || record.commitSha || '';
+        shortSha = commitSha ? commitSha.slice(0, 7) : '';
+      } else if (gitInfo?.isGit && gitInfo.github) {
+        sourceType = 'git-manual';
+        repoSlug = gitInfo.github.slug;
+        repoUrl = gitInfo.github.url;
+        repoWebUrl = gitInfo.github.webUrl;
+        branch = gitInfo.branch || '';
+        commitSha = gitInfo.commitSha || '';
+        shortSha = gitInfo.shortSha || '';
+      }
+
+      const displayName =
+        validation.manifest?.displayName || validation.manifest?.name || entry.name;
+      const name = validation.manifest?.name || entry.name;
+      const isSelf = isSelfPluginDir(fullPath, scope, name, entry.name);
+
+      return {
+        id: key,
+        dirName: entry.name,
+        path: fullPath,
+        scope,
+        name,
+        displayName,
+        version: validation.manifest?.version || '',
+        description: validation.manifest?.description || '',
+        valid: validation.valid,
+        invalidReason: validation.valid ? '' : validation.reason,
+        hasDependencies: validation.valid ? validation.hasDependencies : false,
+        dependencyCount: validation.valid ? validation.dependencyCount : 0,
+        sourceType, // 'managed' | 'git-manual' | 'unmanaged'
+        repoSlug,
+        repoUrl,
+        repoWebUrl,
+        branch,
+        commitSha,
+        shortSha,
+        isSelf,
+        installedAt: record?.installedAt || '',
+        updatedAt: record?.updatedAt || '',
+        lastCheckedAt: record?.lastCheckedAt || '',
+        latestCommitSha: record?.latestCommitSha || '',
+        latestShortSha: record?.latestCommitSha ? record.latestCommitSha.slice(0, 7) : '',
+        updateAvailable: Boolean(
+          record?.latestCommitSha && commitSha && record.latestCommitSha !== commitSha
+        ),
+        pendingRestart: Boolean(pending),
+        pendingCommitSha: pending?.commitSha || '',
+        pendingShortSha: pending?.commitSha ? pending.commitSha.slice(0, 7) : '',
+      };
+    })
+  );
 }
 
 export async function scanAllPlugins({ globalDir, projectRoot, dataDir } = {}) {

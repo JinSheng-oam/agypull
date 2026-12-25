@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
@@ -77,7 +79,11 @@ export function parseGitHubInput(rawUrl, explicitRef = '') {
 
     if (parts.length > 2) {
       if (parts[2] === 'tree' && parts.length >= 4) {
-        urlRef = decodeURIComponent(parts.slice(3).join('/'));
+        try {
+          urlRef = decodeURIComponent(parts.slice(3).join('/'));
+        } catch {
+          throw new GitError('INVALID_URL', 'GitHub URL 路径包含无效的百分比编码。');
+        }
       } else {
         throw new GitError('INVALID_URL', '不支持的 GitHub URL 路径格式。');
       }
@@ -306,7 +312,147 @@ export async function cloneRepository(repoUrl, destDir, { ref = '', timeoutMs = 
   await runGit(args, { timeoutMs });
 }
 
+function resolveDotGitDir(repoDir) {
+  const dotGit = join(repoDir, '.git');
+  if (!existsSync(dotGit)) return '';
+  try {
+    const st = statSync(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (st.isFile()) {
+      const content = readFileSync(dotGit, 'utf8').trim();
+      const match = /^gitdir:\s*(.+)$/i.exec(content);
+      if (match) return resolve(repoDir, match[1].trim());
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function readGitRefSha(gitDir, refName) {
+  const loosePath = join(gitDir, ...refName.split('/'));
+  if (existsSync(loosePath)) {
+    try {
+      const sha = readFileSync(loosePath, 'utf8').trim();
+      if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+    } catch {
+      // fall through
+    }
+  }
+  const packedPath = join(gitDir, 'packed-refs');
+  if (existsSync(packedPath)) {
+    try {
+      const lines = readFileSync(packedPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const space = line.indexOf(' ');
+        if (space === 40 && line.slice(41).trim() === refName) {
+          const sha = line.slice(0, 40);
+          if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return '';
+}
+
+function readOriginUrlFromGitConfig(gitDir) {
+  const configPath = join(gitDir, 'config');
+  if (!existsSync(configPath)) return '';
+  try {
+    const lines = readFileSync(configPath, 'utf8').split(/\r?\n/);
+    let inOrigin = false;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+      if (line.startsWith('[')) {
+        inOrigin = /^\[\s*remote\s+"origin"\s*\]$/i.test(line);
+        continue;
+      }
+      if (inOrigin) {
+        const m = /^url\s*=\s*(.+)$/i.exec(line);
+        if (m) return m[1].trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+/**
+ * Fast, zero-subprocess local git metadata reader. Returns null if repo layout
+ * requires falling back to spawning `git`.
+ */
+function readLocalGitInfoFast(repoDir) {
+  const gitDir = resolveDotGitDir(repoDir);
+  if (!gitDir) return null;
+
+  const headPath = join(gitDir, 'HEAD');
+  if (!existsSync(headPath)) return null;
+
+  let headText;
+  try {
+    headText = readFileSync(headPath, 'utf8').trim();
+  } catch {
+    return null;
+  }
+
+  let commitSha = '';
+  let branch = '';
+  if (headText.startsWith('ref:')) {
+    const refName = headText.slice(4).trim();
+    if (refName.startsWith('refs/heads/')) {
+      branch = refName.slice('refs/heads/'.length);
+    }
+    commitSha = readGitRefSha(gitDir, refName);
+    if (!commitSha) {
+      // Could be commondir (worktree) or reftable; fall back to `git`
+      const commondirPath = join(gitDir, 'commondir');
+      if (existsSync(commondirPath)) {
+        try {
+          const commonDir = resolve(gitDir, readFileSync(commondirPath, 'utf8').trim());
+          commitSha = readGitRefSha(commonDir, refName);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } else if (/^[0-9a-f]{40}$/i.test(headText)) {
+    commitSha = headText;
+  }
+
+  if (!commitSha) return null;
+
+  let remoteUrl = readOriginUrlFromGitConfig(gitDir);
+  if (!remoteUrl) {
+    const commondirPath = join(gitDir, 'commondir');
+    if (existsSync(commondirPath)) {
+      try {
+        const commonDir = resolve(gitDir, readFileSync(commondirPath, 'utf8').trim());
+        remoteUrl = readOriginUrlFromGitConfig(commonDir);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return {
+    isGit: true,
+    commitSha,
+    shortSha: commitSha.slice(0, 7),
+    branch,
+    remoteUrl,
+    github: parseGitHubRemoteOrigin(remoteUrl),
+  };
+}
+
 export async function getLocalGitInfo(repoDir) {
+  const fast = readLocalGitInfoFast(repoDir);
+  if (fast) return fast;
+
   try {
     const commitRes = await runGit(['rev-parse', 'HEAD'], { cwd: repoDir, timeoutMs: 8000 });
     const commitSha = commitRes.stdout;

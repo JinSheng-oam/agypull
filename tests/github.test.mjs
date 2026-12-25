@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildGitEnv,
+  getLocalGitInfo,
   parseGitHubInput,
   parseGitHubRemoteOrigin,
+  runGit,
   validateRef,
 } from '../sidecars/panel/lib/github.mjs';
 
@@ -30,6 +35,10 @@ test('parseGitHubInput rejects non-GitHub hosts, credentials, and injection atte
   assert.throws(() => parseGitHubInput('https://user:pass@github.com/a/b'));
   assert.throws(() => parseGitHubInput('octocat/../evil'));
   assert.throws(() => parseGitHubInput('https://github.com/octocat/repo?foo=bar'));
+  assert.throws(
+    () => parseGitHubInput('https://github.com/octocat/repo/tree/%ZZ'),
+    (err) => err.code === 'INVALID_URL'
+  );
 });
 
 test('validateRef blocks unsafe refs', () => {
@@ -68,5 +77,28 @@ test('buildGitEnv disables interactive prompts and preserves proxy vars', () => 
   } finally {
     if (prev === undefined) delete process.env.HTTPS_PROXY;
     else process.env.HTTPS_PROXY = prev;
+  }
+});
+
+test('getLocalGitInfo fast reader resolves branch, commit SHA, and GitHub origin', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agypull-gitinfo-'));
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'README.md'), 'hello');
+    await runGit(['init'], { cwd: dir });
+    await runGit(['config', 'user.email', 'test@example.com'], { cwd: dir });
+    await runGit(['config', 'user.name', 'Test'], { cwd: dir });
+    await runGit(['add', '.'], { cwd: dir });
+    await runGit(['commit', '-m', 'init'], { cwd: dir });
+    await runGit(['remote', 'add', 'origin', 'https://github.com/octocat/fast-repo.git'], { cwd: dir });
+
+    const info = await getLocalGitInfo(dir);
+    assert.equal(info.isGit, true);
+    assert.equal(info.commitSha.length, 40);
+    assert.equal(info.shortSha.length, 7);
+    assert.equal(info.github?.slug, 'octocat/fast-repo');
+    assert.ok(info.branch.length > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

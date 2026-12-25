@@ -508,6 +508,11 @@ body {
   gap: 2px;
 }
 
+.dropdown-menu.open-up {
+  top: auto;
+  bottom: 28px;
+}
+
 .dropdown-item {
   width: 100%;
   padding: 6px 8px;

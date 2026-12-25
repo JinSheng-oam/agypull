@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
 export const GLOBAL_PLUGINS_DIR = join(homedir(), '.gemini', 'config', 'plugins');
 
@@ -186,8 +186,71 @@ export function readState(dataDir) {
 
 export function writeState(state, dataDir) {
   const filePath = getStateFilePath(dataDir);
-  writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8');
+  const payload = JSON.stringify(state, null, 2);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    writeFileSync(tmpPath, payload, 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    writeFileSync(filePath, payload, 'utf8');
+  }
   return state;
+}
+
+let stateQueue = Promise.resolve();
+
+/**
+ * Serialize state read-modify-write operations in-process to prevent concurrent overwrites.
+ */
+export function mutateState(mutatorFn, dataDir) {
+  const run = stateQueue.then(async () => {
+    const current = readState(dataDir);
+    const next = (await mutatorFn(current)) || current;
+    writeState(next, dataDir);
+    return next;
+  });
+  stateQueue = run.catch(() => {});
+  return run;
+}
+
+/**
+ * Create a temporary working directory on the same drive/filesystem as `preferredBaseDir`
+ * whenever possible so `renameSync` stays atomic and avoids cross-drive `EXDEV`.
+ */
+export function createSameDriveTempDir(preferredBaseDir, prefix = '.agypull-tmp-', dataDir) {
+  const candidates = [];
+  if (preferredBaseDir) {
+    const absPref = resolve(preferredBaseDir);
+    const dataTmp = join(getDataDir(dataDir), 'tmp');
+    const sameRoot =
+      parse(absPref).root.toLowerCase() === parse(resolve(dataTmp)).root.toLowerCase();
+    if (sameRoot) {
+      candidates.push(dataTmp);
+    }
+    candidates.push(absPref);
+    if (!sameRoot) {
+      candidates.push(dataTmp);
+    }
+  } else {
+    candidates.push(join(getDataDir(dataDir), 'tmp'));
+  }
+  candidates.push(tmpdir());
+
+  let lastErr = null;
+  for (const dir of candidates) {
+    try {
+      ensureDir(dir);
+      return mkdtempSync(join(dir, prefix));
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('无法创建临时工作目录。');
 }
 
 export function makePluginKey(scope, pluginDirPath) {
